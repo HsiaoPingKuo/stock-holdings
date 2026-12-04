@@ -5,9 +5,31 @@
 	<meta name="viewport" content="width=device-width, initial-scale=1">
 	<title th:text="|${h.numbers.code} 交易明細 - 持股記帳|">2330 交易明細 - 持股記帳</title>
 	<style>
-		table { border-collapse: collapse; }
-		th, td { border: 1px solid #999; padding: 4px 10px; }
+		/* ===== 版面與字體：避免標題、數字、操作連結被擠到換行 ===== */
+		body {
+			font-family: "Noto Sans TC", "Microsoft JhengHei", "PingFang TC", system-ui, sans-serif;
+			font-size: 15px; line-height: 1.6; color: #1f2937;
+			margin: 24px 32px;
+		}
+		h1 { font-size: 1.6rem; margin: 0 0 0.25rem; }
+		h2 { font-size: 1.2rem; margin: 1.75rem 0 0.5rem; padding-bottom: 0.25rem; border-bottom: 2px solid #e5e7eb; }
+		p { margin: 0.4rem 0; }
+		a { color: #1d4ed8; }
+		/* 表格太寬時在表格內左右捲動，不把整頁撐開 */
+		table {
+			border-collapse: collapse; font-size: 14px;
+			font-variant-numeric: tabular-nums;
+			display: block; max-width: 100%; overflow-x: auto;
+		}
+		th, td { border: 1px solid #d1d5db; padding: 6px 12px; vertical-align: middle; }
+		/* 欄位標題、數字、日期、操作都不換行；只有名稱和說明文字可以換行 */
+		th { background: #f3f4f6; font-weight: 600; white-space: nowrap; }
+		td { white-space: nowrap; }
 		td.num { text-align: right; }
+		tbody tr:hover td { background: #f9fafb; }
+		small.note { display: inline-block; font-size: 12px; line-height: 1.45; white-space: normal; }
+		button { font: inherit; font-size: 14px; padding: 3px 12px; cursor: pointer; }
+		input[type="text"], input[type="date"] { font: inherit; font-size: 14px; padding: 3px 6px; }
 		.error { color: #c00; }
 		.message { color: #070; }
 		.note { color: #888; }
@@ -18,7 +40,12 @@
 		.gain { color: #d00; }
 		.loss { color: #080; }
 		/* 超賣、資料異常的那一筆交易：整列標出來 */
-		tr.marked td { background: #fdd; }
+		tr.marked td, tbody tr.marked:hover td { background: #fdd; }
+		/* 交易清單：日期欄（含推估、資料異常的說明）可以換行；除權息的現金股利欄（含補充保費提示）也可以 */
+		#trades td:first-child { white-space: normal; min-width: 7em; max-width: 16em; }
+		#trades td:last-child form.inline { margin-left: 0.5em; }
+		#dividends td:nth-child(4) { white-space: normal; min-width: 6em; max-width: 12em; }
+		#holding td:nth-child(4) { white-space: normal; min-width: 7em; max-width: 14em; }
 	</style>
 </head>
 <body th:with="n=${h.numbers}">
