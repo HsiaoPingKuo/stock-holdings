@@ -5,9 +5,31 @@
 	<meta name="viewport" content="width=device-width, initial-scale=1">
 	<title>持股記帳</title>
 	<style>
-		table { border-collapse: collapse; }
-		th, td { border: 1px solid #999; padding: 4px 10px; }
+		/* ===== 版面與字體：避免標題、數字、操作連結被擠到換行 ===== */
+		body {
+			font-family: "Noto Sans TC", "Microsoft JhengHei", "PingFang TC", system-ui, sans-serif;
+			font-size: 15px; line-height: 1.6; color: #1f2937;
+			margin: 24px 32px;
+		}
+		h1 { font-size: 1.6rem; margin: 0 0 0.25rem; }
+		h2 { font-size: 1.2rem; margin: 1.75rem 0 0.5rem; padding-bottom: 0.25rem; border-bottom: 2px solid #e5e7eb; }
+		p { margin: 0.4rem 0; }
+		a { color: #1d4ed8; }
+		/* 表格太寬時在表格內左右捲動，不把整頁撐開 */
+		table {
+			border-collapse: collapse; font-size: 14px;
+			font-variant-numeric: tabular-nums;
+			display: block; max-width: 100%; overflow-x: auto;
+		}
+		th, td { border: 1px solid #d1d5db; padding: 6px 12px; vertical-align: middle; }
+		/* 欄位標題、數字、日期、操作都不換行；只有名稱和說明文字可以換行 */
+		th { background: #f3f4f6; font-weight: 600; white-space: nowrap; }
+		td { white-space: nowrap; }
 		td.num { text-align: right; }
+		tbody tr:hover td { background: #f9fafb; }
+		small.note { display: inline-block; font-size: 12px; line-height: 1.45; white-space: normal; }
+		button { font: inherit; font-size: 14px; padding: 3px 12px; cursor: pointer; }
+		input[type="text"], input[type="date"] { font: inherit; font-size: 14px; padding: 3px 6px; }
 		.error { color: #c00; }
 		.message { color: #070; }
 		.note { color: #888; }
@@ -20,7 +42,15 @@
 		.loss { color: #080; }
 		/* 使用者決定：已賣光的持股排在最後、灰字 */
 		tr.sold-out td { color: #999; }
-		tr.section th { text-align: left; background: #eee; }
+		tr.section th { text-align: left; background: #e5e7eb; }
+		/* 清單：名稱欄（含零股、股利提示）和收盤價日期欄（含無成交提示）可以換行，但有固定的寬度範圍 */
+		#holdings td:nth-child(2) { white-space: normal; min-width: 8em; max-width: 19em; }
+		#holdings td:nth-child(6) { white-space: normal; min-width: 7em; max-width: 14em; }
+		/* 新增交易表單：標籤和輸入框排整齊 */
+		#create-form p { display: flex; align-items: center; gap: 0.5em; flex-wrap: wrap; }
+		#create-form label { white-space: nowrap; }
+		#create-form input[type="text"] { width: 14em; }
+		#summary td { min-width: 6em; }
 	</style>
 </head>
 <body>
