@@ -1,0 +1,4246 @@
+ ▐▛███▛█   Claude Code v2.1.337
+▝▜██████▀  Opus 5.5 · Claude Pro
+ ▝▝   ▝▝   C:\TKA102_JavaApp\Workspace_for_practice\stock-holdings
+
+
+> /model                                                                        
+  ⎿  Set model to Opus 5.5 and saved as your default for new sessions
+
+> 請在 stock-holdings 專案做一個小修補：每 30                                   
+  分鐘的除權息補抓檢查，加上「有待查的上市明細」這個條件。                      
+                                                                                
+  開始前                                                                        
+                                                                                
+  1. 先讀 CLAUDE.md，這次的工作要遵守裡面的規則。考試已經結束，以下這些不適用： 
+     - 第 0 節的計分方式                                                        
+     - 第 5 節的考試流程                                                        
+     - 「只做這一題要求的事」的「題目」，改成指「這份指令要求的事」             
+       其他規則都照舊，特別是：                                                 
+     - 第 1 節：先提案，等我回覆「同意」才可以改任何檔案；不自己                
+  commit、push、打 tag                                                          
+     - 第 1 節第 7 點：發現自己之前寫錯了，要主動說明                           
+     - 第 2 節：Clock、BigDecimal、外部 API 的慣例                              
+     - 第 3 節：測試不可以連外網                                                
+     - 第 5.3 節：README、REVIEW 等文件只能先提草稿，我同意後才寫入             
+  2. 提案階段只讀、不改：不改檔案、不開分支。                                   
+  3. 確認工作目錄沒有未 commit 的修改。osv-query.json、osv-result.json          
+  不用管，也不要動。                                                            
+     有其他修改就停下來回報。                                                   
+                                                                                
+  背景（目前的行為）                                                            
+                                                                                
+  - 除權息列表是整個市場一起抓、一起存的。上市需要明細的事件，寫入時狀態就是    
+  PENDING。                                                                     
+  - 但 DividendSyncService.fetchDetails 只查 holding 表裡有的代號。             
+  - DividendSyncScheduler.runBackfillCheck 每 30 分鐘檢查一次，但只有           
+  hasMissingYears 成立時才會執行。                                              
+  - 所以新增一檔「之前沒人持有」的上市股票時，如果持有期間的事件需要明細，要等  
+  到下一個交易日 07:30 才會查。                                                 
+    週五晚上新增要等到週一，期間畫面一直顯示「股利資料更新中」。                
+                                                                                
+  要改的行為                                                                    
+                                                                                
+  runBackfillCheck 的判斷改成：                                                 
+  1. 有缺的年份 → 照舊跑完整的一輪（syncMarket，本來就會在最後查明細）。        
+  2. 沒有缺的年份，但有待查的明細 → 只查明細，不重抓列表。                      
+  3. 兩個都沒有 → 什麼都不做：不寫 log、不發請求，維持現在的行為。              
+                                                                                
+  規則                                                                          
+                                                                                
+  - 只有上市需要明細，上櫃直接判定沒有待查。                                    
+  - 「待查」的定義要和 fetchDetails 完全一樣：                                  
+    - 代號在 holding 表裡（含已賣光的）                                         
+    - 狀態是 PENDING，或是 FAILED 而且今天還沒查過（沿用 findDetailCandidates） 
+    - 除權息日晚於那檔的第一筆交易日                                            
+      請把篩選的邏輯抽成一個方法，讓檢查和實際查詢共用，規則只寫在一個地方。    
+  - 檢查只讀資料庫，不發請求。                                                  
+  - 只查明細的那一輪，冷卻、MarketLocks、被擋就開始冷卻、請求之間隨機等待、中斷 
+  的處理，都和現在的補抓完全一樣。                                              
+    拿不到鎖或冷卻中，就跳過這次，等下次檢查。                                  
+  - 一輪的摘要 log 沿用 DividendSyncResult                                      
+  的格式，讓我看得出這是「只查明細」的一輪。                                    
+  - 不能改變的：                                                                
+    - 每日 07:30 的那一輪                                                       
+    - 啟動輪                                                                    
+    - FAILED 同一天不重查                                                       
+
+  Searched for 1 pattern, ran 6 shell commands (ctrl+o to expand)
+
+● 我讀完了相關程式碼，以下是提案。這段期間沒有改任何檔案，也沒有開分支。
+
+  結論
+
+  改 2 個主程式檔、2 個測試檔，再加 1 個設定類別的註解：
+  - DividendSyncService 多兩個方法：「有沒有待查明細」和「只查明細的一輪」。待查
+    的篩選抽成一個共用方法。
+  - DividendSyncScheduler.runBackfillCheck 照你給的三段判斷改寫。
+
+  工作目錄：在 master，除了 osv-query.json 和 osv-result.json，沒有其他未 commit
+  的修改。
+
+  修改內容
+
+  1. service/DividendSyncService.java
+
+  (a) 抽出共用的篩選方法
+
+  把 fetchDetails 開頭那段（第 433–444 行）原封不動搬到新方法裡：
+
+  /** 待查明細的上市事件：holding 表的代號、PENDING 或「FAILED 
+  且今天還沒查過」、除權息日晚於那檔第一筆交易日 */
+  private List<DividendEvent> detailCandidates(LocalDate today)
+
+  fetchDetails 改成呼叫它，查詢的行為不變。
+
+  (b) 新增 public boolean hasPendingDetails(Market market)
+
+  - 上櫃不讀資料庫，直接回 false。
+  - 上市回 !detailCandidates(LocalDate.now(clock)).isEmpty()。
+  - 只讀資料庫，不發請求。
+
+  (c) 新增 public DividendSyncResult syncDetailsOnly(Market market)
+
+  - syncMarket 外層那段（建 Round、處理 InterruptedException 和
+    RuntimeException、寫摘要 log）抽成一個私有方法 execute(market, 
+    detailsOnly)，syncMarket 和 syncDetailsOnly
+    都呼叫它。這樣中斷和例外的處理只有一份。
+  - 只查明細時不抓列表，直接呼叫現有的 fetchDetails。冷卻、隨機等待（beforeReque
+    st）、被擋就停，都沿用同一段程式。如果傳進來的是上櫃，不發請求，直接回
+    COMPLETED。
+  - 摘要 log 的格式不變，只在市場後面多一個標記：
+    除權息同步 TWSE（只查明細）：COMPLETED，抓到年份 []，失敗年份 []，新增 0 
+    筆、更新 0 筆，明細查 1 筆（查到 1、查不到 0、失敗 0）
+  - DividendSyncResult 這個 record 不改，舊的建構子呼叫都不用動。
+
+  2. service/DividendSyncScheduler.java
+
+  - Trigger 多一個值 BACKFILL_DETAILS("補抓明細")，所以排程的 log 會寫成
+    來源=補抓明細。
+  - attempt 裡原本用 trigger == BACKFILL 判斷「冷卻中或拿不到鎖就跳過」，兩處都
+    改成「補抓和補抓明細都跳過」。實際同步時，BACKFILL_DETAILS 呼叫
+    syncDetailsOnly，其他呼叫 syncMarket。被擋時開始冷卻、釋放 MarketLocks
+    的程式完全共用。
+  - runBackfillCheck 改成：
+  if (syncService.hasMissingYears(market))        attempt(market,
+  Trigger.BACKFILL);
+  else if (syncService.hasPendingDetails(market)) attempt(market,
+  Trigger.BACKFILL_DETAILS);
+  // 兩個都沒有：什麼都不做
+  - 類別最上面的說明（第 24 行）一起更新。
+  - 每日輪、啟動輪的程式碼都不動。
+
+  3. config/DividendSyncProperties.java
+
+  只改 backfillCheckInterval 的註解，補上「或有待查的上市明細」。
+
+  4. 測試（都不連外網）
+
+  DividendSyncServiceTest（用 H2 加假的 client）：
+  - 先只持有 2330 並同步一輪，再新增之前沒人持有的 2884：缺年份是
+    false，待查明細是 true。syncDetailsOnly 之後只查了
+    2884、沒有重抓列表，待查明細變回 false。
+  - 上櫃一律 false。
+  - 除權息日不晚於第一筆交易日：false。
+  - 明細 FAILED 後，當天是 false，隔天是 true。
+  - 只查明細時被擋：回 BLOCKED，事件狀態不變。
+  - 兩筆待查時，請求之間有隨機等待。
+
+  DividendSyncSchedulerTest：
+  - 沒缺年份、有待查明細：只呼叫 syncDetailsOnly。
+  - 有缺年份：只呼叫 syncMarket。
+  - 兩個都沒有：什麼都不呼叫（補強現有的那個測試）。
+  - 只查明細的情況下：冷卻中跳過、拿不到鎖跳過，兩種都不另外排下一次；被擋時開始
+    冷卻。
+
+  需要你知道的地方
+
+  1. FAILED 的重查時間會提早。 定義沿用 findDetailCandidates，所以今天 07:30
+     失敗的明細，過了午夜就算待查，00:00～00:30
+     那次檢查就會重查，週末也會。現在要等下一個交易日
+     07:30。「同一天不重查」的規則仍然成立，只是重查時間從「下一個交易日早上」變
+     成「隔天剛過午夜」。依你寫的規則，這是預期中的結果；如果你想讓補抓只看
+     PENDING，要先告訴我。
+  2. 寫入失敗時會每 30 分鐘重試。 明細查到了但存不進資料庫時，狀態維持
+     PENDING，所以之後每次檢查都會再查一次。現在「某一年失敗、沒留下紀錄」的處理
+     方式也一樣，我認為可以接受。
+  3. 之前的設計疏漏（第 1 節第 7 點）：第 4c
+     階段設計補抓條件時只考慮「缺年份」，沒想到新增一檔之前沒人持有的股票，會出
+     現「年份齊全，但明細還在待查」的情況。README 第 116 行和 API.md 第 385
+     行也只寫了「補登更早年份」。這屬於「AI 犯過的錯」，要不要記進 REVIEW.md
+     由你決定，要的話我再提草稿。
+
+  完成後要更新的文件（只先列出，驗證通過後再給草稿）
+
+  - README.md 第 116 行：補上「新增之前沒人持有的上市股票時，待查的明細也會在 30
+    分鐘內補查」。
+  - README.md 第 269 行：設定說明補上明細的條件。
+  - API.md 第 385 行：PENDING 的說明補上同樣的情況。
+
+  建議的 commit 訊息：fix: 除權息補抓檢查加上「有待查的上市明細」條件
+
+  同意的話，我會在 master 上直接改，還是先開分支（例如
+  fix/backfill-pending-details）？請一併告訴我。
+
+  建議（未實作）
+
+  - 「股利資料更新中」的判斷（findByDetailStatusAndCodeIn）也可以改用同一個
+    detailCandidates，這樣畫面上的提示和實際會不會查就不會不一致。例如 FAILED
+    的事件目前不顯示「更新中」，但隔天會重查。這不在這次的範圍內。
+
+✻ Sautéed for 1m 22s · done 下午5:27
+
+> 同意，但請照以下調整：                                                        
+                                                                                
+  1. 補抓只看 PENDING，不包含 FAILED。FAILED 維持現在的行為：下一個交易日 07:30 
+  的每日輪才重查。                                                              
+     共用的篩選方法加一個參數，決定要不要包含 FAILED。「代號在 holding          
+  表裡」和「除權息日晚於第一筆交易日」仍然只寫在一個地方。                      
+     測試要加一個：FAILED（不論今天有沒有查過）→ 補抓不查。                     
+  2. 寫入失敗每 30 分鐘重試：同意，維持你的做法。                               
+  3. 第 4c 的設計疏漏要記進 REVIEW.md，放在「交卷後的修補」，草稿請寫明：       
+     - 是我交卷後回顧時發現的                                                   
+     - 歸類為 AI 犯過的錯，但我當時也同意了這個設計                             
+  4. 「建議（未實作）」那一點這次不做，請在回報的最後再列一次，我會另外記下來。 
+                                                                                
+  分支：不要在 master 上改。開新分支 fix/backfill-pending-details（從 master    
+  開）。                                                                        
+                                                                                
+  commit 請分成兩個：                                                           
+  - fix: 交卷後 除權息補抓檢查加上「有待查的上市明細」條件（main＋test）        
+  - docs: 交卷後 README、API.md、REVIEW 補上待查明細的補抓說明                  
+    文件草稿（README 第 116、269 行、API.md 第 385                              
+  行、REVIEW.md）在測試通過後提出，我同意後才寫入。                             
+
+● 收到，照調整後的內容開始做。先從 master 開分支。
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Now editing DividendSyncService.
+
+  Read 1 file (ctrl+o to expand)
+
+∷ Interrupted · What should Claude do instead?
+
+> 由我自行commit，或是你幫我commit但不可以加AI浮水印                            
+
+● 了解：可以由我 commit，但不加 Co-Authored-By 之類的 AI
+  尾行。測試通過後，我只用你指定的訊息 commit。接著繼續改程式。
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendSyncService
+        .java)
+  ⎿  Added 15 lines, removed 1 line
+       97 
+       98    /** 同步一個市場一輪。不會丟例外。 */
+       99    public DividendSyncResult syncMarket(Market market) {
+      100 +    return execute(market, false);                            
+      101 +  }                                                           
+      102 +                                                              
+      103 +  /**                                                         
+      104 +   * 補抓排程用：只查上市「待查」（PENDING）的明細，不重抓列表
+          +。                                                            
+      105 +   * 用在年份都抓過、但新增了之前沒人持有的上市股票時；FAILED 
+          +不在這裡查，留給每日輪（同一天不重查的規則不變）。            
+      106 +   * 上櫃不需要明細，不發請求。不會丟例外。                   
+      107 +   */                                                         
+      108 +  public DividendSyncResult syncDetailsOnly(Market market) {  
+      109 +    return execute(market, true);                             
+      110 +  }                                                           
+      111 +                                                              
+      112 +  /** 完整一輪和只查明細共用：中斷、例外的處理和摘要 log 只寫 
+          +一份。 */                                                     
+      113 +  private DividendSyncResult execute(Market market, boolean de
+          +tailsOnly) {                                                  
+      114      Round round = new Round(market);
+      115      try {
+      102 -      round.outcome = run(round);                             
+      116 +      round.outcome = detailsOnly ? runDetailsOnly(round) : ru
+          +n(round);                                                     
+      117      } catch (InterruptedException e) {
+      118        // 伺服器關閉：保留中斷旗標，讓上層的執行緒也知道要停
+      119        Thread.currentThread().interrupt();
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendSyncService
+        .java)
+  ⎿  Added 4 lines, removed 2 lines
+      123        round.outcome = DividendSyncResult.Outcome.ERROR;
+      124      }
+      125      DividendSyncResult result = round.toResult();
+      126 -    log.info("除權息同步 {}：{}，抓到年份 {}，失敗年份 {}，新 
+          -增 {} 筆、更新 {} 筆，明細查 {} 筆（查到 {}、查不到 {}、失敗 {
+          -}）",                                                         
+      127 -        market, result.outcome(), result.fetchedYears(), resul
+          -t.failedYears(), result.eventsInserted(),                     
+      126 +    // 格式和完整一輪相同，只在市場後面標出「只查明細」，看 lo
+          +g 就分得出是哪一種                                            
+      127 +    log.info("除權息同步 {}{}：{}，抓到年份 {}，失敗年份 {}， 
+          +新增 {} 筆、更新 {} 筆，明細查 {} 筆（查到 {}、查不到 {}、失敗
+          + {}）",                                                       
+      128 +        market, detailsOnly ? "（只查明細）" : "", result.outc
+          +ome(), result.fetchedYears(),                                 
+      129 +        result.failedYears(), result.eventsInserted(),        
+      130          result.eventsUpdated(), result.detailsQueried(), resul
+           t.detailsFound(), result.detailsNotFound(),
+      131          result.detailsFailed());
+      132      return result;
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendSyncService
+        .java)
+  ⎿  Added 11 lines, removed 1 line
+      144          return DividendSyncResult.Outcome.BLOCKED;
+      145        }
+      146      }
+      147 -    if (round.market == Market.TWSE && !fetchDetails(round, to
+          -day)) {                                                       
+      147 +    if (round.market == Market.TWSE && !fetchDetails(round, to
+          +day, true)) {                                                 
+      148        return DividendSyncResult.Outcome.BLOCKED;
+      149      }
+      150      return DividendSyncResult.Outcome.COMPLETED;
+      151    }
+      152 
+      153 +  private DividendSyncResult.Outcome runDetailsOnly(Round roun
+          +d) throws InterruptedException {                              
+      154 +    if (round.market != Market.TWSE) {                        
+      155 +      return DividendSyncResult.Outcome.COMPLETED;            
+      156 +    }                                                         
+      157 +    if (!fetchDetails(round, LocalDate.now(clock), false)) {  
+      158 +      return DividendSyncResult.Outcome.BLOCKED;              
+      159 +    }                                                         
+      160 +    return DividendSyncResult.Outcome.COMPLETED;              
+      161 +  }                                                           
+      162 +                                                              
+      163    /** 最早交易那一年（最早 2021）到今年；抓完的過去年份跳過，
+           今年一律重抓。由舊到新。 */
+      164    private List<Integer> yearsToFetch(Market market, LocalDate 
+           earliestTrade, LocalDate today) {
+      165      Set<Integer> completedYears = rangeRepository.findByMarket
+           (market).stream()
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendSyncService
+        .java)
+  ⎿  Added 11 lines
+      197      return false;
+      198    }
+      199 
+      200 +  /**                                                         
+      201 +   * 補抓排程用：有沒有上市「待查」（PENDING）的明細。只讀資料
+          +庫、不發請求。                                                
+      202 +   * 篩選和實際查詢共用 detailCandidates；FAILED 不算，留給每 
+          +日輪重查。上櫃不需要明細，一律沒有。                          
+      203 +   */                                                         
+      204 +  public boolean hasPendingDetails(Market market) {           
+      205 +    if (market != Market.TWSE) {                              
+      206 +      return false;                                           
+      207 +    }                                                         
+      208 +    return !detailCandidates(LocalDate.now(clock), false).isEm
+          +pty();                                                        
+      209 +  }                                                           
+      210 +                                                              
+      211    /** 要從哪一年開始抓：最早交易那一年，但不早於 2021。 */
+      212    private static int firstYearToFetch(LocalDate earliestTrade)
+            {
+      213      return Math.max(FIRST_YEAR, earliestTrade.getYear());
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendSyncService
+        .java)
+  ⎿  Added 4 lines, removed 17 lines
+      250    }
+      251 
+      252    /**
+      253 -   * 上市明細：holding 表裡的代號（含已賣光的）、除權息日晚於 
+          -那檔第一筆交易日、                                            
+      254 -   * 待查或「失敗而且今天還沒查過」的事件。                   
+      253 +   * 查上市明細。要查哪些由 detailCandidates 決定。           
+      254     *
+      255 +   * @param includeFailed 是否也查「失敗而且今天還沒查過」的（
+          +每日輪、啟動輪是 true，只查明細的補抓是 false）               
+      256     * @return false 代表被擋
+      257     */
+      258 -  private boolean fetchDetails(Round round, LocalDate today) t
+          -hrows InterruptedException {                                  
+      259 -    Map<String, LocalDate> firstTradeByCode = tradeRepository.
+          -findFirstTradeDateByCode().stream()                           
+      260 -        .collect(Collectors.toMap(CodeFirstTradeDate::code, Co
+          -deFirstTradeDate::firstTradeDate));                           
+      261 -    if (firstTradeByCode.isEmpty()) {                         
+      262 -      return true;                                            
+      263 -    }                                                         
+      264 -    // 除權息日當天或之前買的才領得到；第一筆交易之前的事件不 
+          -影響這檔，查了也用不到                                        
+      265 -    List<DividendEvent> candidates = eventRepository          
+      266 -        .findDetailCandidates(Market.TWSE, firstTradeByCode.ke
+          -ySet(), DividendDetailStatus.PENDING,                         
+      267 -            DividendDetailStatus.FAILED, today.atStartOfDay())
+      268 -        .stream()                                             
+      269 -        .filter(event -> event.getExDate().isAfter(firstTradeB
+          -yCode.get(event.getCode())))                                  
+      270 -        .toList();                                            
+      271 -                                                              
+      272 -    for (DividendEvent event : candidates) {                  
+      258 +  private boolean fetchDetails(Round round, LocalDate today, b
+          +oolean includeFailed) throws InterruptedException {           
+      259 +    for (DividendEvent event : detailCandidates(today, include
+          +Failed)) {                                                    
+      260        beforeRequest(round);
+      261        round.detailsQueried++;
+      262        DividendDetailResult result = twseDetailClient.fetchDeta
+           il(event.getDetailStockNo(), event.getDetailDate());
+
+● Now add the shared filter method after fetchDetails.
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendSyncService
+        .java)
+  ⎿  Added 23 lines
+      284      return true;
+      285    }
+      286 
+      287 +  /**                                                         
+      288 +   * 要查明細的上市事件。補抓前的檢查和實際查詢都用這個方法， 
+          +規則只寫在這裡：                                              
+      289 +   * - 代號在 holding 表裡（含已賣光的）                      
+      290 +   * - 狀態是 PENDING；includeFailed 時再加上「FAILED 而且今天
+          +還沒查過」（同一天不重查）                                    
+      291 +   * - 除權息日晚於那檔的第一筆交易日                         
+      292 +   */                                                         
+      293 +  private List<DividendEvent> detailCandidates(LocalDate today
+          +, boolean includeFailed) {                                    
+      294 +    Map<String, LocalDate> firstTradeByCode = tradeRepository.
+          +findFirstTradeDateByCode().stream()                           
+      295 +        .collect(Collectors.toMap(CodeFirstTradeDate::code, Co
+          +deFirstTradeDate::firstTradeDate));                           
+      296 +    if (firstTradeByCode.isEmpty()) {                         
+      297 +      return List.of();                                       
+      298 +    }                                                         
+      299 +    return eventRepository                                    
+      300 +        .findDetailCandidates(Market.TWSE, firstTradeByCode.ke
+          +ySet(), DividendDetailStatus.PENDING,                         
+      301 +            DividendDetailStatus.FAILED, today.atStartOfDay())
+      302 +        .stream()                                             
+      303 +        // 補抓只查 PENDING：FAILED 維持「下一個交易日 07:30  
+          +的每日輪才重查」                                              
+      304 +        .filter(event -> includeFailed || event.getDetailStatu
+          +s() == DividendDetailStatus.PENDING)                          
+      305 +        // 除權息日當天或之前買的才領得到；第一筆交易之前的事 
+          +件不影響這檔，查了也用不到                                    
+      306 +        .filter(event -> event.getExDate().isAfter(firstTradeB
+          +yCode.get(event.getCode())))                                  
+      307 +        .toList();                                            
+      308 +  }                                                           
+      309 +                                                              
+      310    /** 同一個市場的每兩個請求之間隨機等一下（非整數秒），第一個
+           請求不用等。 */
+      311    private void beforeRequest(Round round) throws InterruptedEx
+           ception {
+      312      if (round.requestSent) {
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendSyncService
+        .java)
+  ⎿  Added 1 line
+      37   * ① 從所有交易最早的那一年（最早 2021）到今年，挑出要抓的年份
+          ：抓完的過去年份跳過，今年每一輪都抓
+      38   * ② 每一年查一次列表：有資料 → 寫入事件；沒資料 → 記成抓過；失
+          敗 → 不記錄，下一輪再試；被擋 → 停止
+      39   * ③ 只有上市：對 holding 表裡的代號、除權息日晚於那檔第一筆交
+          易日、用列表算不出官方值的事件查明細
+      40 + * 另外有「只查明細」的一輪（syncDetailsOnly）：補抓排程發現有 
+         +待查明細、但年份都抓過時用，只做 ③ 而且只查 PENDING。          
+      41   *
+      42   * 官方 API 一律在交易外呼叫（F-01）：這個類別不加 @Transaction
+          al，寫入交給 DividendEventWriter 的短交易。
+      43   * 同一個市場的每兩個請求之間隨機等 3.2～5.8 秒（沿用行情的設定
+          ）。不會丟例外。
+
+● Now the scheduler.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 沒有 Python，改用 Edit 工具。
+
+  Read 1 file (ctrl+o to expand)
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendSyncSchedul
+        er.java)
+  ⎿  Added 2 lines, removed 1 line
+      21   * 除權息同步的排程（第 6 題第 4c 階段）。每個市場三種觸發：
+      22   * - 啟動：等那個市場「行情的啟動輪」結束才跑（QuoteRefreshSche
+          duler 通知），兩邊不會同時打同一個市場
+      23   * - 每日：每個交易日 07:30（台北時間）；休市日跳過
+      24 - * - 補抓：每 30 分鐘檢查一次，只有「有年份完全沒有紀錄」時才跑
+         -，平常只讀資料庫、不發請求                                     
+      24 + * - 補抓：每 30 分鐘檢查一次，平常只讀資料庫、不發請求。有年份
+         +完全沒有紀錄 → 跑完整一輪；                                    
+      25 + *   年份都有紀錄、但有上市待查（PENDING）的明細（例如新增了之 
+         +前沒人持有的股票）→ 只查明細，不重抓列表                       
+      26   * 每日和補抓都在啟動輪結束後才開始排。
+      27   *
+      28   * 和行情共用兩樣東西：
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendSyncSchedul
+        er.java)
+  ⎿  Added 1 line, removed 1 line
+      29   * - MarketLocks：拿不到鎖代表行情或另一輪除權息正在跑 → 啟動輪
+          、每日輪延後再試，補抓這次跳過
+      30   * - MarketRefreshState 的冷卻：冷卻中不查；同步被擋時開始冷卻
+          ，行情排程也會跟著停
+      31   *
+      32 - * 每一輪的摘要（年份、筆數、有沒有被擋）由 DividendSyncService
+         -.syncMarket 寫；這裡只寫來源和跳過、延後、冷卻的原因。         
+      32 + * 每一輪的摘要（年份、筆數、有沒有被擋）由 DividendSyncService
+         +（syncMarket、syncDetailsOnly）寫；這裡只寫來源和跳過、延後、冷
+         +卻的原因。                                                     
+      33   */
+      34  public class DividendSyncScheduler implements AutoCloseable {
+      35 
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendSyncSchedul
+        er.java)  ⎿  Added 6 lines, removed 1 line
+      36    private static final Logger log = LoggerFactory.getLogger(Div
+          idendSyncScheduler.class);
+      37 
+      38    enum Trigger {
+      39 -    STARTUP("啟動"), DAILY("每日"), BACKFILL("補抓");          
+      39 +    STARTUP("啟動"), DAILY("每日"), BACKFILL("補抓"), BACKFILL_
+         +DETAILS("補抓明細");                                           
+      40 
+      41      private final String label;
+      42 
+      43      Trigger(String label) {
+      44        this.label = label;
+      45      }
+      46 +                                                               
+      47 +    /** 補抓（含只查明細）冷卻中或拿不到鎖就跳過：30 分鐘後還會
+         +再檢查，不必另外排。 */                                        
+      48 +    private boolean skipsWhenBusy() {                          
+      49 +      return this == BACKFILL || this == BACKFILL_DETAILS;     
+      50 +    }                                                          
+      51    }
+      52 
+      53    private final DividendSyncService syncService;
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendSyncSchedul
+        er.java)
+  ⎿  Added 8 lines, removed 4 lines
+      127      scheduleNextDaily(market);
+      128    }
+      129 
+      130 -  /** 補抓檢查：不看休市日；沒有缺的年份就什麼都不做（不寫 log
+          -、不發請求）。冷卻中或拿不到鎖就跳過，下次檢查再說。 */       
+      130 +  /**                                                         
+      131 +   * 補抓檢查：不看休市日。有缺的年份 → 完整一輪（最後本來就會
+          +查明細）；沒有缺的年份、但有待查明細 → 只查明細；             
+      132 +   * 兩個都沒有就什麼都不做（不寫 log、不發請求）。冷卻中或拿 
+          +不到鎖就跳過，下次檢查再說。                                  
+      133 +   */                                                         
+      134    void runBackfillCheck(Market market) {
+      135      try {
+      133 -      if (!syncService.hasMissingYears(market)) {             
+      134 -        return;                                               
+      136 +      if (syncService.hasMissingYears(market)) {              
+      137 +        attempt(market, Trigger.BACKFILL);                    
+      138 +      } else if (syncService.hasPendingDetails(market)) {     
+      139 +        attempt(market, Trigger.BACKFILL_DETAILS);            
+      140        }
+      136 -      attempt(market, Trigger.BACKFILL);                      
+      141      } catch (RuntimeException e) {
+      142        // 這是 scheduleWithFixedDelay 的工作：例外丟出去會讓之
+           後的檢查全部停掉，所以一定要接住
+      143        log.warn("除權息排程 來源={} 市場={} 發生例外", Trigger.
+           BACKFILL.label, market, e);
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendSyncSchedul
+        er.java)
+  ⎿  Added 1 line, removed 1 line
+      153      MarketRefreshState state = refreshService.state(market);
+      154      Instant now = clock.instant();
+      155      if (state.isCoolingDown(now)) {
+      156 -      if (trigger == Trigger.BACKFILL) {                      
+      156 +      if (trigger.skipsWhenBusy()) {                          
+      157          log.info("除權息排程 來源={} 市場={}：冷卻中（到 {}）
+           ，這次跳過", trigger.label, market, state.cooldownUntil());
+      158          return Optional.empty();
+      159        }
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendSyncSchedul
+        er.java)
+  ⎿  Added 1 line, removed 1 line
+      161        return Optional.of(state.cooldownUntil());
+      162      }
+      163      if (!marketLocks.tryAcquire(market)) {
+      164 -      if (trigger == Trigger.BACKFILL) {                      
+      164 +      if (trigger.skipsWhenBusy()) {                          
+      165          log.info("除權息排程 來源={} 市場={}：行情或另一輪除權
+           息正在跑，這次跳過", trigger.label, market);
+      166          return Optional.empty();
+      167        }
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendSyncSchedul
+        er.java)
+  ⎿  Added 2 lines, removed 1 line
+      171      }
+      172      try {
+      173        log.info("除權息排程 來源={} 市場={}：開始同步", trigger
+           .label, market);
+      174 -      DividendSyncResult result = syncService.syncMarket(marke
+          -t);                                                           
+      174 +      DividendSyncResult result = trigger == Trigger.BACKFILL_
+          +DETAILS ? syncService.syncDetailsOnly(market)                 
+      175 +          : syncService.syncMarket(market);                   
+      176        if (result.blocked()) {
+      177          // 和行情共用同一份狀態：行情的排程也會看到冷卻，這段
+           時間兩邊都不查這個市場
+      178          Instant until = clock.instant().plus(cooldown);
+
+● Properties comment next.
+
+  Read 1 file (ctrl+o to expand)
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\config\DividendSyncProperti
+        es.java)
+  ⎿  Added 1 line, removed 1 line
+      12   *
+      13   * @param enabled               排程開關（測試時關掉，避免跑測
+          試時發出請求）
+      14   * @param dailyTime             每個交易日同步一次的時間
+      15 - * @param backfillCheckInterval 多久檢查一次「有沒有年份還沒有 
+         -紀錄」（檢查只讀資料庫，有缺才發請求）                         
+      15 + * @param backfillCheckInterval 多久檢查一次「有沒有年份還沒有 
+         +紀錄，或有上市待查的明細」（檢查只讀資料庫，有缺才發請求）     
+      16   * @param retryDelay            啟動輪、每日輪拿不到市場鎖（另
+          一邊正在跑）時，延後多久再試
+      17   */
+      18  @ConfigurationProperties("dividend.sync")
+
+● 接著寫測試，先看測試裡的假 client 和輔助方法。
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+● 先在 service 測試加上待查明細的檢查和「只查明細」一輪的測試。
+
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\service\DividendSyncService
+        Test.java)
+  ⎿  Added 118 lines
+      260      assertThat(service.hasMissingYears(Market.TPEX)).isTrue();
+      261    }
+      262 
+      263 +  // ===== 補抓：待查的上市明細（交卷後修補）=====            
+      264 +                                                              
+      265 +  @Test                                                       
+      266 +  void 新增之前沒人持有的上市股票_年份不缺但有待查明細_只查明 
+          +細不重抓列表() {                                              
+      267 +    hold("2330", Market.TWSE, LocalDate.of(2025, 6, 10), 1500)
+          +;                                                             
+      268 +    service.syncMarket(Market.TWSE);                          
+      269 +    // 2884 的權息事件已經存進來，但當時沒人持有：維持待查、沒
+          +查過                                                          
+      270 +    assertThat(esun().getDetailStatus()).isEqualTo(DividendDet
+          +ailStatus.PENDING);                                           
+      271 +    assertThat(service.hasPendingDetails(Market.TWSE)).isFalse
+          +();                                                           
+      272 +                                                              
+      273 +    hold("2884", Market.TWSE, LocalDate.of(2025, 7, 1), 2000);
+      274 +    assertThat(service.hasMissingYears(Market.TWSE)).isFalse()
+          +;                                                             
+      275 +    assertThat(service.hasPendingDetails(Market.TWSE)).isTrue(
+          +);                                                            
+      276 +                                                              
+      277 +    twseList.asked.clear();                                   
+      278 +    DividendSyncResult result = service.syncDetailsOnly(Market
+          +.TWSE);                                                       
+      279 +                                                              
+      280 +    assertThat(twseList.asked).isEmpty();                     
+      281 +    assertThat(detailClient.asked).containsExactly("2884");   
+      282 +    assertThat(result.outcome()).isEqualTo(Outcome.COMPLETED);
+      283 +    assertThat(result.fetchedYears()).isEmpty();              
+      284 +    assertThat(result.detailsQueried()).isEqualTo(1);         
+      285 +    assertThat(result.detailsFound()).isEqualTo(1);           
+      286 +    assertThat(esun().getDetailStatus()).isEqualTo(DividendDet
+          +ailStatus.FOUND);                                             
+      287 +    assertThat(service.hasPendingDetails(Market.TWSE)).isFalse
+          +();                                                           
+      288 +  }                                                           
+      289 +                                                              
+      290 +  @Test                                                       
+      291 +  void 待查明細_上櫃一律沒有_只查明細也不發請求() {           
+      292 +    hold("8069", Market.TPEX, LocalDate.of(2025, 6, 1), 1000);
+      293 +    service.syncMarket(Market.TPEX);                          
+      294 +    tpexList.asked.clear();                                   
+      295 +                                                              
+      296 +    assertThat(service.hasPendingDetails(Market.TPEX)).isFalse
+          +();                                                           
+      297 +    DividendSyncResult result = service.syncDetailsOnly(Market
+          +.TPEX);                                                       
+      298 +                                                              
+      299 +    assertThat(result.outcome()).isEqualTo(Outcome.COMPLETED);
+      300 +    assertThat(tpexList.asked).isEmpty();                     
+      301 +    assertThat(detailClient.asked).isEmpty();                 
+      302 +  }                                                           
+      303 +                                                              
+      304 +  @Test                                                       
+      305 +  void 待查明細_除權息日不晚於第一筆交易日_不算() {           
+      306 +    hold("2330", Market.TWSE, LocalDate.of(2025, 6, 10), 1500)
+          +;                                                             
+      307 +    service.syncMarket(Market.TWSE);                          
+      308 +    // 除權息當天才買：領不到，和實際查詢的規則一樣不算待查   
+      309 +    hold("2884", Market.TWSE, ESUN_EX_DATE, 2000);            
+      310 +                                                              
+      311 +    assertThat(service.hasPendingDetails(Market.TWSE)).isFalse
+          +();                                                           
+      312 +    service.syncDetailsOnly(Market.TWSE);                     
+      313 +    assertThat(detailClient.asked).isEmpty();                 
+      314 +  }                                                           
+      315 +                                                              
+      316 +  @Test                                                       
+      317 +  void 明細失敗_不論今天有沒有查過_補抓都不查_留給每日輪() {  
+      318 +    hold("2884", Market.TWSE, LocalDate.of(2025, 7, 1), 2000);
+      319 +    detailClient.answer = stockNo -> DividendDetailResult.fail
+          +ed();                                                         
+      320 +    service.syncMarket(Market.TWSE);                          
+      321 +    assertThat(esun().getDetailStatus()).isEqualTo(DividendDet
+          +ailStatus.FAILED);                                            
+      322 +                                                              
+      323 +    // 當天：不算待查，只查明細也不送                         
+      324 +    assertThat(service.hasPendingDetails(Market.TWSE)).isFalse
+          +();                                                           
+      325 +    service.syncDetailsOnly(Market.TWSE);                     
+      326 +    assertThat(detailClient.asked).containsExactly("2884");   
+      327 +                                                              
+      328 +    // 隔天（今天還沒查過）：補抓仍然不查                     
+      329 +    clock.advance(Duration.ofDays(1));                        
+      330 +    assertThat(service.hasPendingDetails(Market.TWSE)).isFalse
+          +();                                                           
+      331 +    service.syncDetailsOnly(Market.TWSE);                     
+      332 +    assertThat(detailClient.asked).containsExactly("2884");   
+      333 +                                                              
+      334 +    // 每日輪（完整一輪）照舊會重查                           
+      335 +    detailClient.answer = stockNo -> esunDetail();            
+      336 +    service.syncMarket(Market.TWSE);                          
+      337 +    assertThat(detailClient.asked).containsExactly("2884", "28
+          +84");                                                         
+      338 +    assertThat(esun().getDetailStatus()).isEqualTo(DividendDet
+          +ailStatus.FOUND);                                             
+      339 +  }                                                           
+      340 +                                                              
+      341 +  @Test                                                       
+      342 +  void 只查明細被擋_停止並回報被擋_狀態不變() {               
+      343 +    hold("2330", Market.TWSE, LocalDate.of(2025, 6, 10), 1500)
+          +;                                                             
+      344 +    service.syncMarket(Market.TWSE);                          
+      345 +    hold("2884", Market.TWSE, LocalDate.of(2025, 7, 1), 2000);
+      346 +    detailClient.answer = stockNo -> DividendDetailResult.bloc
+          +ked();                                                        
+      347 +                                                              
+      348 +    DividendSyncResult result = service.syncDetailsOnly(Market
+          +.TWSE);                                                       
+      349 +                                                              
+      350 +    assertThat(result.outcome()).isEqualTo(Outcome.BLOCKED);  
+      351 +    assertThat(result.detailsQueried()).isEqualTo(1);         
+      352 +    assertThat(esun().getDetailStatus()).isEqualTo(DividendDet
+          +ailStatus.PENDING);                                           
+      353 +    assertThat(esun().getDetailCheckedAt()).isNull();         
+      354 +    assertThat(service.hasPendingDetails(Market.TWSE)).isTrue(
+          +);                                                            
+      355 +  }                                                           
+      356 +                                                              
+      357 +  @Test                                                       
+      358 +  void 只查明細_兩筆待查之間也隨機等3點2到5點8秒() {          
+      359 +    hold("2330", Market.TWSE, LocalDate.of(2025, 6, 10), 1500)
+          +;                                                             
+      360 +    service.syncMarket(Market.TWSE);                          
+      361 +    // 另找一檔沒人持有的權息事件，和 2884 一起變成待查       
+      362 +    DividendEvent other = eventRepository.findAll().stream()  
+      363 +        .filter(event -> event.getMarket() == Market.TWSE && e
+          +vent.getKind() == DividendKind.CASH_AND_STOCK                 
+      364 +            && !event.getCode().equals("2884")                
+      365 +            && event.getDetailStatus() == DividendDetailStatus
+          +.PENDING)                                                     
+      366 +        .findFirst()                                          
+      367 +        .orElseThrow();                                       
+      368 +    hold("2884", Market.TWSE, LocalDate.of(2025, 6, 2), 2000);
+      369 +    hold(other.getCode(), Market.TWSE, LocalDate.of(2025, 6, 2
+          +), 1000);                                                     
+      370 +    pause.waits.clear();                                      
+      371 +                                                              
+      372 +    DividendSyncResult result = service.syncDetailsOnly(Market
+          +.TWSE);                                                       
+      373 +                                                              
+      374 +    assertThat(result.detailsQueried()).isEqualTo(2);         
+      375 +    assertThat(detailClient.asked).containsExactlyInAnyOrder("
+          +2884", other.getCode());                                      
+      376 +    // 兩個請求、等一次；第一個請求不用等                     
+      377 +    assertThat(pause.waits).hasSize(1)                        
+      378 +        .allSatisfy(wait -> assertThat(wait).isBetween(Duratio
+          +n.ofMillis(3200), Duration.ofMillis(5800)));                  
+      379 +  }                                                           
+      380 +                                                              
+      381    // ===== 列表失敗、被擋 =====
+      382 
+      383    @Test
+
+● 除權息日剛好是 6/2 的事件會被「晚於第一筆交易日」排除，所以買進日改到 5/30
+  比較保險。
+
+● Bash(f=src/test/java/io/hsiaopingkuo/stockholdings/service/DividendSyncService
+      Test.java && sed -i 's/hold("2884", Market.TWSE, LocalDate.of(2025, 6, 2),
+      2000);/hold(…)
+  ⎿  368:            hold("2884", Market.TWSE, LocalDate.of(2025, 5, 30),
+     2000);
+     369:            hold(other.getCode(), Market.TWSE, LocalDate.of(2025,
+     5, 30), 1000
+     );
+     … +35 lines (ctrl+o to expand)
+  ⎿  Updated src\test\java\io\hsiaopingkuo\stockholdings\service\DividendSy
+     ncServiceTest.java +2 -2
+      365                                                  && event.getDe
+           tailStatus() == DividendDetailStatus.PENDING)
+      366                                  .findFirst()
+      367                                  .orElseThrow();
+      368 -                hold("2884", Market.TWSE, LocalDate.of(2025, 6
+          -, 2), 2000);                                                  
+      369 -                hold(other.getCode(), Market.TWSE, LocalDate.o
+          -f(2025, 6, 2), 1000);                                         
+      368 +                hold("2884", Market.TWSE, LocalDate.of(2025, 5
+          +, 30), 2000);                                                 
+      369 +                hold(other.getCode(), Market.TWSE, LocalDate.o
+          +f(2025, 5, 30), 1000);                                        
+      370                  pause.waits.clear();
+      371 
+      372                  DividendSyncResult result = service.syncDetail
+           sOnly(Market.TWSE);
+
+● Now the scheduler tests.
+
+  Read 1 file, ran 1 shell command (ctrl+o to expand)
+
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\service\DividendSyncSchedul
+        erTest.java)
+  ⎿  Added 1 line
+      55      clock = new MutableClock(LocalDateTime.of(2026, 11, 24, 7,
+          30));
+      56      syncService = mock(DividendSyncService.class);
+      57      given(syncService.syncMarket(any())).willAnswer(call -> res
+          ult(call.getArgument(0), Outcome.COMPLETED));
+      58 +    given(syncService.syncDetailsOnly(any())).willAnswer(call -
+         +> result(call.getArgument(0), Outcome.COMPLETED));             
+      59      refreshService = mock(QuoteRefreshService.class);
+      60      given(refreshService.state(Market.TWSE)).willReturn(twseSta
+          te);
+      61      given(refreshService.state(Market.TPEX)).willReturn(tpexSta
+          te);
+
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\service\DividendSyncSchedul
+        erTest.java)
+  ⎿  Added 66 lines, removed 1 line
+      143    // ===== 補抓 =====
+      144 
+      145    @Test
+      146 -  void 補抓_沒有缺的年份_不同步也不發請求() {                 
+      146 +  void 補抓_沒有缺的年份也沒有待查明細_不同步也不發請求() {   
+      147      given(syncService.hasMissingYears(Market.TWSE)).willReturn
+           (false);
+      148 +    given(syncService.hasPendingDetails(Market.TWSE)).willRetu
+          +rn(false);                                                    
+      149 
+      150      scheduler().runBackfillCheck(Market.TWSE);
+      151 
+      152      verify(syncService, never()).syncMarket(any());
+      153 +    verify(syncService, never()).syncDetailsOnly(any());      
+      154      verifyNoInteractions(taskScheduler);
+      155    }
+      156 
+      157    @Test
+      158 +  void 補抓_沒有缺的年份但有待查明細_只查明細() {             
+      159 +    given(syncService.hasMissingYears(Market.TWSE)).willReturn
+          +(false);                                                      
+      160 +    given(syncService.hasPendingDetails(Market.TWSE)).willRetu
+          +rn(true);                                                     
+      161 +                                                              
+      162 +    scheduler().runBackfillCheck(Market.TWSE);                
+      163 +                                                              
+      164 +    verify(syncService).syncDetailsOnly(Market.TWSE);         
+      165 +    verify(syncService, never()).syncMarket(any());           
+      166 +    verifyNoInteractions(taskScheduler);                      
+      167 +  }                                                           
+      168 +                                                              
+      169 +  @Test                                                       
+      170 +  void 補抓_有缺的年份_跑完整一輪_不另外只查明細() {          
+      171 +    given(syncService.hasMissingYears(Market.TWSE)).willReturn
+          +(true);                                                       
+      172 +    given(syncService.hasPendingDetails(Market.TWSE)).willRetu
+          +rn(true);                                                     
+      173 +                                                              
+      174 +    scheduler().runBackfillCheck(Market.TWSE);                
+      175 +                                                              
+      176 +    verify(syncService).syncMarket(Market.TWSE);              
+      177 +    verify(syncService, never()).syncDetailsOnly(any());      
+      178 +  }                                                           
+      179 +                                                              
+      180 +  @Test                                                       
+      181 +  void 只查明細_冷卻中跳過_也不另外排() {                     
+      182 +    twseState.startCooldown(taipei(24, 7, 50));               
+      183 +    given(syncService.hasPendingDetails(Market.TWSE)).willRetu
+          +rn(true);                                                     
+      184 +                                                              
+      185 +    scheduler().runBackfillCheck(Market.TWSE);                
+      186 +                                                              
+      187 +    verify(syncService, never()).syncDetailsOnly(any());      
+      188 +    verifyNoInteractions(taskScheduler);                      
+      189 +  }                                                           
+      190 +                                                              
+      191 +  @Test                                                       
+      192 +  void 只查明細_拿不到市場鎖就跳過_也不另外排() {             
+      193 +    given(syncService.hasPendingDetails(Market.TWSE)).willRetu
+          +rn(true);                                                     
+      194 +    assertThat(marketLocks.tryAcquire(Market.TWSE)).isTrue(); 
+      195 +    try {                                                     
+      196 +      scheduler().runBackfillCheck(Market.TWSE);              
+      197 +    } finally {                                               
+      198 +      marketLocks.release(Market.TWSE);                       
+      199 +    }                                                         
+      200 +                                                              
+      201 +    verify(syncService, never()).syncDetailsOnly(any());      
+      202 +    verifyNoInteractions(taskScheduler);                      
+      203 +  }                                                           
+      204 +                                                              
+      205 +  @Test                                                       
+      206 +  void 只查明細被擋_這個市場開始冷卻() {                      
+      207 +    clock = new MutableClock(LocalDateTime.of(2026, 11, 24, 13
+          +, 40));                                                       
+      208 +    given(syncService.hasPendingDetails(Market.TWSE)).willRetu
+          +rn(true);                                                     
+      209 +    given(syncService.syncDetailsOnly(Market.TWSE)).willReturn
+          +(result(Market.TWSE, Outcome.BLOCKED));                       
+      210 +                                                              
+      211 +    scheduler().runBackfillCheck(Market.TWSE);                
+      212 +                                                              
+      213 +    assertThat(twseState.cooldownUntil()).isEqualTo(taipei(24,
+          + 14, 10));                                                    
+      214 +    assertThat(tpexState.isCoolingDown(clock.instant())).isFal
+          +se();                                                         
+      215 +    // 鎖有放掉：行情或下一輪拿得到                           
+      216 +    assertThat(marketLocks.tryAcquire(Market.TWSE)).isTrue(); 
+      217 +    marketLocks.release(Market.TWSE);                         
+      218 +  }                                                           
+      219 +                                                              
+      220 +  @Test                                                       
+      221    void 補抓_有缺的年份_週末也同步一輪() {
+      222      // 11/28 是星期六：補抓不看休市日
+      223      clock = new MutableClock(LocalDateTime.of(2026, 11, 28, 10
+           , 0));
+
+● 先確認 MarketLocks 是不是可重入的鎖。如果是，同一個執行緒會再拿到鎖，「拿不到
+  鎖」那個測試就測不出來。
+
+  Searched for 1 pattern (ctrl+o to expand)
+
+● 用的是
+  Semaphore，同一個執行緒也拿不到第二次，所以測試有效。接著跑相關的測試類別。
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+● 三個類別全部通過：排程 14 個、同步 23 個（新增 6 個）、重播整合測試 5
+  個。再看一次主程式的 diff。
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 程式和測試都完成了。接著讀 REVIEW.md
+  的結構來準備文件草稿（這一步只讀，不改檔案）。
+
+  Searched for 1 pattern (ctrl+o to expand)
+
+● REVIEW.md 裡還沒有「交卷後的修補」這一節，草稿會新增在檔案最後。先看第 6
+  題「AI 犯過的錯」的寫法和檔案結尾。
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 程式和測試都改好了，相關的三個測試類別全部通過。目前在
+  fix/backfill-pending-details 分支上，還沒有 commit。
+
+  改了哪些檔案
+
+  檔案: service/DividendSyncService.java
+  內容: 新增 detailCandidates(today, includeFailed) 共用篩選方法，用
+    includeFailed 決定要不要把今天還沒查過的 FAILED 算進來。「代號在 holding
+    表裡」和「除權息日晚於第一筆交易日」只寫在這裡。另外新增
+    hasPendingDetails、syncDetailsOnly。中斷、例外處理和摘要 log 改由
+    syncMarket 和 syncDetailsOnly 共用
+  ────────────────────────────────────────
+  檔案: service/DividendSyncScheduler.java
+  內容: runBackfillCheck 改成三段判斷。新增
+    BACKFILL_DETAILS("補抓明細")，冷卻中或拿不到鎖時和原本的補抓一樣跳過
+  ────────────────────────────────────────
+  檔案: config/DividendSyncProperties.java
+  內容: 只改註解
+  ────────────────────────────────────────
+  檔案: DividendSyncServiceTest.java
+  內容: 新增 6 個測試，包含你要的「FAILED
+    不論今天有沒有查過，補抓都不查」，也確認每日輪照舊會重查 FAILED
+  ────────────────────────────────────────
+  檔案: DividendSyncSchedulerTest.java
+  內容: 新增 5
+    個測試：只查明細、有缺年份時跑完整一輪、冷卻中跳過、拿不到鎖跳過、被擋時開始
+  冷卻。原本「兩個條件都不成立」的測試也補強了
+
+  只查明細那一輪的 log 長這樣：
+  除權息排程 來源=補抓明細 市場=TWSE：開始同步
+  除權息同步 TWSE（只查明細）：COMPLETED，抓到年份 []，失敗年份 []，新增 0 
+  筆、更新 0 筆，明細查 1 筆（查到 1、查不到 0、失敗 0）
+
+  每日 07:30 的那一輪和啟動輪，程式碼都沒改，FAILED 的查法也沒變。
+
+  測試結果
+
+  ./mvnw -q test -Dtest=DividendSyncServiceTest,DividendSyncSchedulerTest,Divide
+  ndReplayIntegrationTest
+  - DividendSyncSchedulerTest：14 個，全部通過
+  - DividendSyncServiceTest：23 個，全部通過
+  - DividendReplayIntegrationTest：5 個，全部通過
+
+  依照之前的約定，全部的 ./mvnw test 我沒有跑，請你跑一次。
+
+  怎麼驗證
+
+  1. ./mvnw test，預期全部通過。
+  2. 實際操作（需要連官方網站）：啟動後，新增一檔之前沒人持有、持有期間有權息的
+     上市股票（例如 2884，買進日 2025-07-01）。
+     - 預期 30 分鐘內 log 出現 來源=補抓明細 和 （只查明細） 這兩行。
+     - 明細頁的「股利資料更新中」消失。
+
+  Commit
+
+  測試通過後，請告訴我要自己 commit，還是由我來。由我 commit
+  的話，只會用下面這行訊息，不加 AI 尾行：
+
+  git add src/main src/test
+  git commit -m "fix: 交卷後 除權息補抓檢查加上「有待查的上市明細」條件"
+  osv-query.json、osv-result.json 不會被加進去。
+
+  文件草稿（還沒寫入，等你同意）
+
+  README.md 第 116 行，原本那行不動，在下面加一行：
+  - **補登了更早年份的交易**時，每 30 分鐘會檢查一次，有缺的年份在背景補抓。
+  - **新增之前沒人持有的上市股票**時，同一個檢查也會補查持有期間還沒查過的除權息
+  明細（只查明細，不重抓整年的列表），不用等到下一個交易日
+  07:30。查詢失敗的明細仍然等下一個交易日 07:30 再查。
+
+  README.md 第 269 行：
+  | `dividend.sync.backfill-check-interval` | 30m | 多久檢查一次有沒有年份還沒抓
+  ，或有上市股票的除權息明細還沒查（只讀資料庫，有缺才發請求） |
+
+  API.md 第 385 行：
+  - 補登了更早年份的交易時，伺服器會在背景補抓那一年；新增之前沒人持有的上市股票
+  時，會在背景補查持有期間的除權息明細。這段期間狀態是 `PENDING`。
+
+  REVIEW.md：目前沒有「交卷後的修補」這一節，會新增在檔案最後（第 9
+  題之後）。fix commit 的編號等 fix commit 完成後再填：
+  ## 交卷後的修補
+
+  ### 除權息補抓檢查加上「有待查的上市明細」條件
+
+  交卷後我自己回顧程式時發現：除權息的補抓檢查只看「有沒有年份完全沒抓過」。新增
+  一檔之前沒人持有的上市股票時，年份都抓過，但持有期間需要明細的事件還在待查，要
+  等到下一個交易日 07:30
+  才會查。週五晚上新增要等到週一，期間畫面一直顯示「股利資料更新中」。
+
+  修正：補抓檢查多一個條件，年份都抓過、但有待查（PENDING）的上市明細時，只查明
+  細、不重抓列表。查詢失敗（FAILED）的明細仍然留給每日 07:30
+  的那一輪。「哪些明細要查」的規則抽成一個方法，檢查和實際查詢共用。
+
+  ### AI 犯過的錯
+  | # | 錯誤 | 怎麼發現 | 處理 |
+  |---|---|---|---|
+  | 1 | 第 6 題 4c
+  階段設計補抓檢查時，條件只有「有年份完全沒有紀錄」，沒考慮到新增之前沒人持有的
+  上市股票時，會出現「年份都抓過、但明細還在待查」的情況。我當時也同意了這個設計
+  | 交卷後我回顧時發現 | 補抓檢查加上「有待查的上市明細」條件（`xxxxxxx`） |
+
+  其他提醒
+
+  - TESTLOG：這個問題是回顧程式時發現的，不是實際操作時發現的，我判斷不用記。如
+    果你之後實際操作有重現，再告訴我。
+  - ai-log：這次的對話記得用 /export 匯出放進 ai-log/，commit 前檢查有沒有密碼或
+    token。
+
+  還沒做的部分
+
+  - 文件草稿等你同意才寫入，寫入後就是第二個 commit（docs: 交卷後 
+    README、API.md、REVIEW 補上待查明細的補抓說明）。
+  - 全部的 ./mvnw test 和實際操作驗證，等你執行。
+
+  建議（未實作）
+
+  - 「股利資料更新中」的判斷（findByDetailStatusAndCodeIn）也可以改用同一個
+    detailCandidates，這樣畫面上的提示和實際會不會查就不會不一致。例如 FAILED
+    的事件目前不顯示「更新中」，但下一個交易日的每日輪會重查。
+
+✻ Brewed for 3m 26s · done 下午5:33
+
+※ recap: 我們在讓每 30 分鐘的除權息補抓檢查也去查待查的上市明細；分支上的程式已改好，相關測試也都通過了，但還沒 commit。下一步請你跑一次 ./mvnw test，再告訴我要自己 commit 還是由我來。 (turn off recaps in /config)
+> 全部測試通過了，幫我 commit                                                   
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Commit 好了，在 fix/backfill-pending-details 分支上，還沒 push：
+
+  b9003a0 fix: 交卷後 除權息補抓檢查加上「有待查的上市明細」條件
+
+  - 這個 commit 只包含 src/main 和 src/test 的 5
+    個檔案，osv-query.json、osv-result.json 沒有被加進去。
+  - 訊息只有你指定的那一行，沒有加 AI 尾行。
+
+  上一則的 REVIEW.md 草稿裡，commit 編號原本寫 xxxxxxx，現在會填成 b9003a0：
+
+  | 1 | 第 6 題 4c 階段設計補抓檢查時，……我當時也同意了這個設計 |
+  交卷後我回顧時發現 | 補抓檢查加上「有待查的上市明細」條件（`b9003a0`） |
+
+  下一步是文件。README 第 116、269 行、API.md 第 385 行和 REVIEW.md
+  的草稿都在上一則回覆裡，你回覆「同意」後我才寫入，寫入後再 commit 成第二個
+  commit：docs: 交卷後 README、API.md、REVIEW 補上待查明細的補抓說明。
+
+✻ Crunched for 7s · done 下午5:38
+
+> 同意                                                                          
+
+  Read 2 files, ran 1 shell command (ctrl+o to expand)
+
+● Update(README.md)
+  ⎿  Added 1 line
+      114  - **伺服器啟動時**也會抓一次：每個市場在收盤價的啟動查詢結束後
+           開始，抓「最早一筆交易的那一年（最早 2021 年）到今年」。
+      115    以前年份抓完過的就不再抓，今年每次都會重抓。
+      116  - **補登了更早年份的交易**時，每 30 分鐘會檢查一次，有缺的年份
+           在背景補抓。
+      117 +- **新增之前沒人持有的上市股票**時，同一個檢查也會補查持有期間
+          +還沒查過的除權息明細（只查明細，不重抓整年的列表），不用等到下
+          +一個交易日 07:30。查詢失敗的明細仍然等下一個交易日 07:30 再查 
+          +。                                                            
+      118  - 每兩個請求之間隨機等 3.2～5.8 秒；被官方擋下時，和收盤價一起
+           暫停 30 分鐘。
+      119 
+      120  **「股利資料更新中」的意思**：這檔持股持有期間的除權息資料還沒
+           抓完（例如剛啟動、剛補登更早的交易、官方暫時連不上）。
+
+● Update(README.md)
+  ⎿  Added 1 line, removed 1 line
+      267  | `quote.dividend-read-timeout`<br>（環境變數 `DIVIDEND_READ_T
+           IMEOUT`） | 20s | 除權息 API 等待回應的上限（一次查一整年，實
+           測約 5 秒，行情的 5 秒不夠）；建立連線沿用 `quote.connect-time
+           out` |
+      268  | `dividend.sync.enabled` | true | 除權息同步的開關 |
+      269  | `dividend.sync.daily-time` | 07:30 | 每個交易日重抓今年的時
+           間（台北時間） |
+      270 -| `dividend.sync.backfill-check-interval` | 30m | 多久檢查一次
+          -有沒有年份還沒抓（只讀資料庫，有缺才發請求） |                
+      270 +| `dividend.sync.backfill-check-interval` | 30m | 多久檢查一次
+          +有沒有年份還沒抓，或有上市股票的除權息明細還沒查（只讀資料庫，
+          +有缺才發請求） |                                              
+      271  | `dividend.sync.retry-delay` | 5m | 收盤價或另一輪除權息正在
+           查時，延後多久再試 |
+      272  | `idempotency.retention` | 24h | 同一個 `Idempotency-Key` 保
+           留多久 |
+      273  | `idempotency.cleanup-enabled` | true | 是否定期刪除過期紀錄
+           |
+
+● Update(API.md)
+  ⎿  Added 1 line, removed 1 line
+      382  | `PENDING` | 還有年份或明細沒抓完 | 顯示「股利資料更新中，稍
+           後重新整理」 |
+      383 
+      384  - **股利資料每天更新一次**：交易日早上 07:30 抓今年的資料。官
+           方當天稍晚才公布的除權息，隔天才會出現。
+      385 -- 補登了更早年份的交易時，伺服器會在背景補抓那一年，這段期間狀
+          -態是 `PENDING`。                                              
+      385 +- 補登了更早年份的交易時，伺服器會在背景補抓那一年；新增之前沒
+          +人持有的上市股票時，會在背景補查持有期間的除權息明細。這段期間
+          +狀態是 `PENDING`。                                            
+      386  - `dividend_status` 是整檔持股的狀態。除此之外，只要 `dividend
+           s` 裡有 `source: "UNAVAILABLE"` 的事件，也請另外提示使用者，並
+           在那一筆明細上標示「無法取得」。
+      387  - 上市股票如果官方沒有提供除息明細，每股現金股利改用除權息列表
+           上的「權值＋息值」，這個數字只有 6 位小數。持股很多時，現金股
+           利可能比官方實際發放的少 1 元。
+      388 
+
+● Bash(cat >> REVIEW.md <<'EOF'…)
+  ⎿   API.md    |  2 +-
+      README.md |  3 ++-
+      REVIEW.md | 13 +++++++++++++
+     … +6 lines (ctrl+o to expand)
+  ⎿  Updated REVIEW.md +13
+      336  4. 在沒有上市除權息明細 API 的環境（例如主考官的測試伺服器）跑
+           一次，確認「無法取得」的顯示和每天重試的請求量。
+      337  5. 新增一個 migration 刪掉 `holding.lots`、`buy_price`，完成「
+           擴充 → 遷移 → 收縮」的最後一步。
+      338  6. 備份：H2 檔案模式強制結束時可能遺失最近的寫入，正式環境要有
+           定期備份，或改用有交易紀錄檔的資料庫。
+      339 +                                                              
+      340 +## 交卷後的修補                                               
+      341 +                                                              
+      342 +### 除權息補抓檢查加上「有待查的上市明細」條件                
+      343 +                                                              
+      344 +交卷後我自己回顧程式時發現：除權息的補抓檢查只看「有沒有年份完
+          +全沒抓過」。新增一檔之前沒人持有的上市股票時，年份都抓過，但持
+          +有期間需要明細的事件還在待查，要等到下一個交易日 07:30 才會查 
+          +。週五晚上新增要等到週一，期間畫面一直顯示「股利資料更新中」。
+      345 +                                                              
+      346 +修正：補抓檢查多一個條件，年份都抓過、但有待查（PENDING）的上 
+          +市明細時，只查明細、不重抓列表。查詢失敗（FAILED）的明細仍然留
+          +給每日 07:30 的那一輪。「哪些明細要查」的規則抽成一個方法，檢 
+          +查和實際查詢共用。                                            
+      347 +                                                              
+      348 +### AI 犯過的錯                                               
+      349 +| # | 錯誤 | 怎麼發現 | 處理 |                                
+      350 +|---|---|---|---|                                             
+      351 +| 1 | 第 6 題 4c 階段設計補抓檢查時，條件只有「有年份完全沒有 
+          +紀錄」，沒考慮到新增之前沒人持有的上市股票時，會出現「年份都抓
+          +過、但明細還在待查」的情況。我當時也同意了這個設計 | 交卷後我 
+          +回顧時發現 | 補抓檢查加上「有待查的上市明細」條件（`b9003a0`）
+          + |                                                            
+
+● 文件已經照草稿寫入，也 commit 好了。兩個 commit 都在
+  fix/backfill-pending-details 分支上，還沒有 push：
+
+  8c8259f docs: 交卷後 README、API.md、REVIEW 補上待查明細的補抓說明
+  b9003a0 fix: 交卷後 除權息補抓檢查加上「有待查的上市明細」條件
+  9888165 Merge pull request #22 …（master）
+
+  改了哪些檔案
+
+  - README.md：第 116
+    行下面多一行「新增之前沒人持有的上市股票」的說明；backfill-check-interval
+    那一列補上明細的條件。
+  - API.md：第 385 行補上「補查持有期間的除權息明細」。
+  - REVIEW.md：檔案最後新增「交卷後的修補」一節，「AI 犯過的錯」表格裡填的是
+    b9003a0。
+
+  兩個 commit 訊息都只有你指定的那一行，沒有加 AI
+  尾行。osv-query.json、osv-result.json 沒有動，也沒有 commit。
+
+  你要做的
+
+  1. 用下面的指令 push 這個分支，再照之前的方式開 PR，用一般 merge 合併回
+     master，不要用 squash：
+  git push -u origin fix/backfill-pending-details
+  2. 這次的對話用 /export 匯出放進 ai-log/，commit 前檢查有沒有密碼或 token。
+
+  建議（未實作）
+
+  - 「股利資料更新中」的判斷（findByDetailStatusAndCodeIn）也可以改用同一個
+    detailCandidates，這樣畫面上的提示和實際會不會查就不會不一致。例如 FAILED
+    的事件目前不顯示「更新中」，但下一個交易日的每日輪會重查。
+
+✻ Cogitated for 21s · done 下午5:38
+
+※ recap: 這次是幫除權息補抓檢查加上「有待查的上市明細」條件，程式和文件的兩個 commit 都已經做好，放在 fix/backfill-pending-details 分支上。下一步請你 push 這個分支，再開 PR 用一般 merge 合併回 master。 (turn off recaps in /config)
+
+> 請在 stock-holdings 專案做 PR                                                 
+  A：上市除權息「明細」和「列表參考價」的一致性比對。                           
+                                                                                
+  開始前                                                                        
+                                                                                
+  1. 先讀 CLAUDE.md，這次的工作要遵守裡面的規則。考試已經結束，以下這些不適用： 
+     - 第 0 節的計分方式                                                        
+     - 第 5 節的考試流程                                                        
+     - 「只做這一題要求的事」的「題目」，改成指「這份指令要求的事」             
+       其他規則都照舊，特別是：                                                 
+     - 第 1 節：先提案，等我回覆「同意」才可以改任何檔案；不自己                
+  commit、push、打 tag                                                          
+     - 第 1 節第 7 點：發現自己之前寫錯了，要主動說明                           
+     - 第 2 節：BigDecimal、RoundingMode 要寫清楚、Clock、註解寫「為什麼」      
+     - 第 3 節：測試不可以連外網                                                
+     - 第 5.3 節：README、API.md、REVIEW 等文件只能先提草稿，我同意後才寫入     
+  2. 提案階段只讀、不改：不改檔案、不開分支、不切換分支。                       
+  3. 確認：                                                                     
+     - 工作目錄沒有未 commit 的修改。osv-query.json、osv-result.json            
+  不用管，也不要動。                                                            
+     - master 已經包含 PR B（commit                                             
+  b9003a0「除權息補抓檢查加上『有待查的上市明細』條件」）。                     
+       任何一項不符合，就停下來回報，不要自己 pull 或合併。                     
+                                                                                
+  背景                                                                          
+                                                                                
+  - DividendSourceRule.resolve：上市事件只要查到明細（FOUND），就完全採用明細的 
+  現金股利和配股，只檢查不是空值、不是負數。                                    
+  - 明細和列表之間沒有交叉比對。                                                
+  - 如果是我們自己解析錯（欄位對錯、「每千股」和「每股」的單位搞混、官方改了格  
+  式），程式不會發現，只會默默算出錯的股利。                                    
+                                                                                
+  要做的事                                                                      
+                                                                                
+  1. 比對規則（純計算，放在 calc 套件，不連網、不碰資料庫）                     
+     - 輸入：前收、減除股利參考價（列表）、明細的每股現金股利 C、每千股配股 S。 
+     - 用官方「減除股利參考價」的公式，從 C、S 反推參考價，跟列表的值比較。     
+       我的理解是：(前收 − C) ÷ (1 + S / 1000)。                                
+       請先查證證交所公布的正式公式，確認對不對、捨入到第幾位、用什麼捨入方式。 
+       提案時附上來源；查不到就說「不確定」，不要猜。                           
+     - 結果分三種：                                                             
+       - 一致                                                                   
+       - 對不上                                                                 
+       - 無法比對：缺少任何一個值，或事件本身是 ambiguous                       
+     - 「無法比對」不算「對不上」，不顯示待確認。                               
+  2. log                                                                        
+     - 在寫入明細結果、而且結果是 FOUND 的時候比對一次。對不上就記一筆 WARN。   
+     - 內容包含：代號、除權息日、明細的 C 和                                    
+  S、反推的參考價、列表的參考價、差距。                                         
+     - 打開頁面時不寫 log。                                                     
+  3. 網頁顯示「待確認」                                                         
+     - 只改明細頁的除權息表：對不上的那一筆，「來源」顯示「官方（待確認）」，並 
+  加一行小字：                                                                  
+       「明細和參考價對不上，請以券商入帳為準」。                               
+     - 清單頁不顯示。                                                           
+     - 顯示時用存在 dividend_event 的欄位重新比對，不新增資料表欄位，不新增     
+  Flyway。                                                                      
+  4. 不能改變的                                                                 
+     - /api/v1、/api/v2 的回應欄位和內容完全不變（App                           
+  不顯示這個提示，是刻意的決定）                                                
+     - 股利、配股、損益的計算結果                                               
+     - 採用哪個來源的規則（DividendSourceRule）                                 
+     - 只做標記，不自動修正任何數字：對不上時，程式分不出是明細錯還是列表錯     
+  5. 這份指令沒有要求的改善，列在回覆最後的「建議（未實作）」，不要順便做。     
+     例如：上櫃也做比對、清單頁也顯示、「股利資料更新中」改用 detailCandidates  
+  的判斷。                                                                      
+                                                                                
+  誤差範圍要先用真實資料決定（這一步最重要）                                    
+                                                                                
+  範圍太嚴，正常的股票也會一直顯示「待確認」，使用者會學會忽略它。              
+  提案前，請用現有的真實資料驗證：                                              
+  - src/test/resources 裡 4a 階段存下來的官方明細和列表 JSON                    
+  - 本機的 data/ 資料庫裡 detail_status = FOUND 的事件                          
+    - 只能讀；請先複製到暫存位置再開，不要直接開 data/                          
+  裡的檔案（伺服器可能正在用）                                                  
+    - 不要修改 data/                                                            
+  - 至少要涵蓋：一般的權息（例如 2884）、有現金增資的、配股比例比較高的         
+                                                                                
+  把每一筆的「反推值 − 列表值」列成表，再根據結果提出誤差範圍和理由。           
+  如果現有資料不夠，需要向官方查詢新的資料，先列出要查哪些（代號、日期、請求數  
+  ），等我同意才查。                                                            
+  查詢時遵守 CLAUDE.md 2.1 的間隔規則。                                         
+                                                                                
+  如果發現有真實資料對不上，先不要改任何東西，在提案裡回報，那可能是現有的解析  
+  錯誤。                                                                        
+                                                                                
+  第一步：提案（只回覆，不改檔案）                                              
+                                                                                
+  1. 公式的查證結果和來源                                                       
+  2. 真實資料的比對表，以及建議的誤差範圍                                       
+  3. 預計新增和修改的檔案、方法；網頁的資料從哪裡傳到畫面                       
+  4. 要加的測試                                                                 
+  5. README.md、API.md、REVIEW.md 的修改草稿（內容見下方「文件」）              
+     等我回覆「同意」後，才進行第二步。                                         
+                                                                                
+  第二步：實作（我同意後）                                                      
+                                                                                
+  1. 從 master 開分支：git switch -c feat/dividend-detail-consistency master    
+  2. 寫程式和測試。測試至少要涵蓋：                                             
+     - 比對規則：                                                               
+       - 用真實資料算出來的一致                                                 
+       - 剛好在誤差範圍邊界的                                                   
+       - 配股單位差 1000 倍 → 對不上                                            
+       - 現金股利欄位對錯 → 對不上                                              
+       - 缺值、ambiguous → 無法比對                                             
+     - 寫入 FOUND 的明細：對不上時記 WARN，一致時不記                           
+     - 明細頁：對不上那一筆顯示「官方（待確認）」和說明，一致的不顯示           
+     - /api/v2 的明細回應：有對不上的事件時，JSON 和改之前完全一樣              
+       開發中只跑相關的測試類別，全部的測試由我自己跑 ./mvnw test。             
+  3. 文件照我同意的草稿寫入；我有修改的地方，照我改的版本寫。                   
+                                                                                
+  文件（草稿要包含的內容）                                                      
+                                                                                
+  - README.md：在說明明細頁或除權息資料的地方，補充「官方（待確認）」的意思，以 
+  及使用者該怎麼做。                                                            
+  - API.md：補一句「網頁會在明細和參考價對不上時顯示待確認；API                 
+  不提供這個欄位，數字和來源照常回傳」。                                        
+  - REVIEW.md：在「交卷後的修補」加一個小項目：                                 
+    - 問題：查到明細就完全採用，沒有交叉比對，如果是我們自己解析錯，系統不會發  
+  現。這是我交卷後回顧時發現的。                                                
+    - 我做的決定：                                                              
+      - 只記 log 和在網頁標記，不自動修正                                       
+      - App 不顯示，因為要改 API 欄位                                           
+      - 不新增資料表欄位，顯示時重新比對                                        
+      - 誤差範圍用真實資料決定                                                  
+    - 如果驗證時發現現有的解析錯誤，另外列進「AI 犯過的錯」                     
+                                                                                
+  完成後回報（照 CLAUDE.md 第 1 節第 8 點）                                     
+                                                                                
+  1. 改了哪些檔案（附上 git status 和 git diff --stat）                         
+  2. 我要怎麼驗證：網頁上要看哪一檔、哪一筆，以及預期看到什麼。                 
+     如果現有資料都一致，說明怎麼在本機製造一筆對不上的資料來看畫面，但不要動   
+  data/。                                                                       
+  3. 相關測試的結果，並提醒我自己跑 ./mvnw test                                 
+  4. 還沒做或做不完的部分                                                       
+  5. 建議的 commit 分法：每個 commit 包含哪些檔案、commit 訊息。                
+     - 格式照 CLAUDE.md 第 4 節，描述寫「交卷後」，不寫題號。                   
+     - main 和 test 要放在同一個 commit。                                       
+     - 建議分成三個：                                                           
+       - 比對規則＋測試                                                         
+       - log 和網頁顯示＋測試                                                   
+       - 文件                                                                   
+
+● 先確認工作目錄、目前的分支，以及 master 有沒有包含 PR B。
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 前置條件都符合。接著讀除權息的計算規則、實體和解析的程式碼。
+
+  Read 1 file, listed 1 directory, ran 1 shell command (ctrl+o to expand)
+
+● 接著看明細 client 的解析方式，以及測試資源裡的 2884 明細 JSON。
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+● 接著看上市列表 JSON 的欄位，以及 2884 那一列。
+
+  Searched for 1 pattern (ctrl+o to expand)
+
+● 列表上 2884 的減除股利參考價 32.67 與明細反推值一致，但權值+息值 1.527222
+  對不上，待會一併查證；接下來查官方公式並尋找本機資料庫檔案與 H2 工具。 
+  · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Web Search("證交所 減除股利參考價 計算公式 除權息前收盤價 現金股利
+            無償配股率")
+  ⎿  Did 1 search in 7s
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 搜尋結果確認了公式，但小數位數和捨入方式只有第三方文章提到，所以請 web-fetch
+  讀證交所的原始文件確認。
+
+● web-fetch(Read TWSE ex-right formula docs)
+  ⎿  Received 148 bytes
+
+› Message from web-fetch
+  ## Report: TWSE ex-rights/ex-dividend reference price pages
+
+  **Pages read**
+  - https://www.twse.com.tw/zh/announcement/ex-right/twt49u.html (HTTP 200,
+  readable, the only page with usable text)
+  - https://investoredu.twse.com.tw/FileSystem/eBook/12_%E8%82%A1%E7%A5%A8%E9%99
+  %A4%E6%AC%8A%E9%99%A4%E6%81%AF%E5%8F%83%E8%80%83%E5%83%B9%E8%A8%88%E7%AE%97%E8
+  %AA%AA%E6%98%8E.pdf (HTTP 200, PDF. The text layer was not readable; the tool
+  returned raw binary. Content not available to me. The PDF was saved to a local
+  file, which the harness reports.)
+  - https://investoredu.twse.com.tw/FileSystem/eBook/%E9%99%A4%E6%AC%8A%E6%81%AF
+  %E5%8F%83%E8%80%83%E5%83%B9.pdf (HTTP 200, PDF. Same result: raw binary, not
+  readable. Also saved to a local file.)
+
+  The two PDFs were not usefully read. Nothing below comes from them.
+  Re-fetching these URLs would return the same binary output.
+
+  **Answers from the TWSE calculation-results page (twt49u.html)**
+
+  The page lists the following under 「**公式：**」:
+
+  1. 除權息參考價 = (除權息前收盤價-息值+現金增資認購價\*現金增資配股率)/(1+無償
+  配股率+現金增資配股率)
+  2. 減除股利參考價 = (除權息前收盤價-息值)/(1+無償配股率)
+
+  a) **減除股利參考價**: formula quoted above. Inputs are 除權息前收盤價 and
+  息值 (the page's formula uses 息值, not 現金股利 by name), and 無償配股率. The
+  page does not define 無償配股率. It does not say whether it is 每千股無償配股
+  / 1000 or includes 員工紅利轉增資. Not stated.
+
+  b) **除權息參考價 (with 現金增資)**: formula quoted above. Extra inputs are
+  現金增資認購價 and 現金增資配股率. The denominator includes 現金增資配股率 as
+  well as 無償配股率.
+
+  c) **Rounding**: not stated on the page. No decimal places and no rounding
+  method (四捨五入 / 無條件捨去 / 無條件進位) appear there.
+
+  d) **權值+息值**: not stated. This term does not appear on the page I read, so
+  its definition and decimal places are unknown to me.
+
+  e) **Worked numeric examples**: none on the page I read.
+
+  **Not verified (PDFs unreadable)**: definitions of 權值+息值, 無償配股率
+  details, rounding rules, and worked examples may be in the two TWSE eBook
+  PDFs. Someone would need to extract their text locally (for example with
+  pdftotext) or check another readable source.
+
+  Final URL read: https://www.twse.com.tw/zh/announcement/ex-right/twt49u.html
+
+● web-fetch 讀不出那兩份 PDF 的文字，改用 Read 直接打開 harness 存下的檔案。
+
+  Read 1 file · 1 failed (ctrl+o to expand)
+
+● PDF 的公式和兩個範例都算到小數 2 位，但範例無論四捨五入或無條件捨去結果都相同
+  ，所以捨入方式仍未確定。我接下來會查看第二份 PDF 是否有捨入規則。 · summary
+
+  Read 1 file (ctrl+o to expand)
+
+● 兩份官方文件公式一致，但沒寫捨入方式，所以要用實際資料反推。接下來我會用 H2
+  打開複製出來的資料庫，原始的 data/ 不動。 · summary
+  Ran 2 shell commands (ctrl+o to expand)
+
+● 本機資料庫目前沒有任何 FOUND 的明細，只有測試資源裡的 2884 和 2330
+  有真實資料。接下來我會用資料庫裡的上市列表反推捨入方式，以 6
+  位小數的參考價去比對列表上 2 位小數的值。 · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 資料庫中 4,867
+  筆無現金增資的上市事件，減除股利參考價全部等於無條件捨去至小數點後 2 位，其中
+  842 筆用四捨五入會對不上。接下來我會從資料庫挑出有現金增資、配股比例高或股價高
+  的候選，向官方查明細。 · summary
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+● 2330 的反推值 1060.49998 與列表的 1060.49 不一致，若用四捨五入或 ±0.005
+  的容許值判斷會被誤判；2884 的還原參考價 32.672778 與明細反推的 32.673267 差
+  0.000489，原因可能是官方配股率與明細顯示的「10
+  股」有落差。接下來我會查看明細頁與 /api/v2 的資料流，規劃要修改的地方。 
+  · summary
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+● 明細頁的資料是由 controller 透過 view.replay().dividends() 取得後包成
+  DividendRow，而 DividendDetail
+  沒有事件原始值，所以接下來要找事件是從哪裡載入的。 · summary
+
+  Listed 2 directories, ran 4 shell commands (ctrl+o to expand)
+
+● 資料都收集好了，現在整理成提案。這段期間只有讀取，沒有改任何檔案，也沒有開或切
+  換分支。
+
+  結論
+
+  - 公式已查證，和你的理解一致：(前收 − C) ÷ (1 +
+    S/1000)。官方文件沒有寫捨入方式，但用本機 4,867
+    筆列表資料反推，結果是無條件捨去到小數 2 位，不是四捨五入。
+  - 現有的真實明細不夠決定誤差範圍。 本機資料庫沒有任何 FOUND
+    的明細，真實明細只有測試資源裡的 2884 和
+    2330，沒有「有現金增資的」和「配股比例高的」。下面列了要向官方查的 10
+    筆，等你同意才查。
+  - 現有兩筆比對都一致，沒有發現解析錯誤。但 2884 有一個小落差要讓你知道，見第 2
+    節。
+
+  1. 公式查證
+
+  項目: 公式
+  結果: 減除股利參考價 ＝（除權前一日收盤價 − 現金股利）／（1 ＋ 無償配股率）
+  依據: 證交所 除權除息計算結果表
+    (https://www.twse.com.tw/zh/announcement/ex-right/twt49u.html)的「公式」欄；
+  證交所投資人知識網《股票除權除息參考價計算說明》(201801修)
+    (https://investoredu.twse.com.tw/FileSystem/eBook/%E9%99%A4%E6%AC%8A%E6%81%A
+  F%E5%8F%83%E8%80%83%E5%83%B9.pdf)
+    第二點
+  ────────────────────────────────────────
+  項目: 無償配股率
+  結果: （盈餘配股 ＋ 法定盈餘公積、資本公積配股）÷
+    可參與權利分派的股數。明細的「每千股無償配股」÷ 1000 就是這個比率
+  依據: 同一份 PDF 的範例：(30,000,000 ＋ 7,500,000) ÷ 300,000,000 ＝ 0.125
+  ────────────────────────────────────────
+  項目: 小數位數
+  結果: 2 位
+  依據: PDF 範例：77.94、18.13
+  ────────────────────────────────────────
+  項目: 捨入方式
+  結果: 官方文件沒有寫。PDF 的範例用四捨五入或無條件捨去，結果都一樣，分不出來
+  依據: —
+  ────────────────────────────────────────
+  項目: 捨入方式（實測）
+  結果: 無條件捨去（DOWN）
+  依據: 本機資料庫 2023-01～2026-12 的上市列表中，沒有現金增資的 4,867
+    筆：用「前收 − 權值+息值」（6 位小數）反推，4,867 筆全部等於 DOWN 到 2
+    位。其中 842 筆的 HALF_UP 結果和 DOWN 不同，這 842 筆用 HALF_UP 都對不上
+
+  2. 真實資料的比對
+
+  「差距」＝ 反推值（不捨入）−
+  列表值。如果明細和官方用的數字完全相同，因為官方是無條件捨去，差距應該落在 0 
+  以上、0.01 以下。
+
+  代號: 2884 權息
+  除權息日: 2025-07-22
+  前收: 34.20
+  C: 1.2
+  S（每千股）: 10
+  反推值: 32.673267
+  列表值: 32.67
+  差距: +0.003267
+  官方完整值 (前收 − 權值+息值): 32.672778
+  反推 − 官方完整值: +0.000489
+  ────────────────────────────────────────
+  代號: 2330 息
+  除權息日: 2025-06-12
+  前收: 1,065.00
+  C: 4.50002
+  S（每千股）: 0
+  反推值: 1,060.49998
+  列表值: 1,060.49
+  差距: +0.00998
+  官方完整值 (前收 − 權值+息值): 1,060.49998
+  反推 − 官方完整值: 0
+
+  需要你知道的兩件事：
+
+  - 2330 的差距是 +0.00998，幾乎碰到
+    0.01。如果規則寫成「四捨五入後相等」或「上下差 0.005
+    以內」，正常的股票會被判成對不上，這就是你擔心的「範圍太嚴」。
+  - 2884 有落差，但不是解析錯誤。
+    用列表的「權值+息值」可以還原官方算出來的完整參考價
+    32.672778，用明細反推則是 32.673267，相差 0.000489，相對誤差大約十萬分之
+    1.5。可能的原因是官方用實際股數計算配股率，明細只顯示「10 股」。小數 2
+    位的比對仍然一致。但同樣的相對誤差放到股價高、配股多的股票上，差距可能超過
+    0.01。例如 6669 前收 7,800、每千股約配 1,983 股，參考價 2,614.99，十萬分之
+    1.5 就是 0.04。所以誤差範圍要加上按比例的部分，比例要多大要看更多資料。
+
+  要向官方查的明細（等你同意）
+
+  API：{TWSE_BASE_URL}/rwd/zh/exRight/TWT49UDetail?STK_NO=代號&T1=yyyyMMdd&respo
+  nse=json，共 10 個請求。一次只送一個，間隔隨機 3.2～5.8 秒，總共大約 1
+  分鐘。被擋（403 或回傳 HTML）就停止，不重試。結果先存在暫存資料夾。要放進
+  src/test/resources/dividends/ 的檔案，實作時再一起決定。
+
+  ┌──────┬────────────┬──────────────────────────────────────────────────┐
+  │ 代號 │  除權息日  │                     為什麼查                     │
+  ├──────┼────────────┼──────────────────────────────────────────────────┤
+  │ 6669 │ 2026-09-02 │ 權，配股率最高（約 1,983‰），股價最高（7,800）   │
+  ├──────┼────────────┼──────────────────────────────────────────────────┤
+  │ 1808 │ 2024-09-26 │ 權息，配股率高（約 1,257‰）                      │
+  ├──────┼────────────┼──────────────────────────────────────────────────┤
+  │ 3056 │ 2023-08-18 │ 權息，配股率高、股價低（48）                     │
+  ├──────┼────────────┼──────────────────────────────────────────────────┤
+  │ 2597 │ 2024-08-14 │ 權，配股率剛好約 400‰                            │
+  ├──────┼────────────┼──────────────────────────────────────────────────┤
+  │ 6446 │ 2026-07-09 │ 權息，股價高（1,530）                            │
+  ├──────┼────────────┼──────────────────────────────────────────────────┤
+  │ 1519 │ 2024-07-25 │ 權息，股價高（940）                              │
+  ├──────┼────────────┼──────────────────────────────────────────────────┤
+  │ 7610 │ 2026-07-13 │ 有現金增資，股價高（2,650）                      │
+  ├──────┼────────────┼──────────────────────────────────────────────────┤
+  │ 2614 │ 2026-10-06 │ 有現金增資、權息                                 │
+  ├──────┼────────────┼──────────────────────────────────────────────────┤
+  │ 6191 │ 2025-07-18 │ 有現金增資、權息                                 │
+  ├──────┼────────────┼──────────────────────────────────────────────────┤
+  │ 3311 │ 2025-06-19 │ 只有現金增資、沒有配股（減除股利參考價 ＝ 前收） │
+  └──────┴────────────┴──────────────────────────────────────────────────┘
+
+  前 6 筆沒有現金增資，可以用列表的「權值+息值」還原官方完整值，量出明細和官方之
+  間的相對誤差。後 4 筆用來確認「有現金增資時，減除股利參考價不受增資影響」。
+
+  誤差範圍（暫定，查完再定數字）
+
+  - 判定一致：−ε ≤ 差距 < 0.01 + ε，其中 ε ＝ max(0.01, 列表值 × k)。
+  - k 取查到的資料裡「反推 − 官方完整值」的最大相對誤差，再乘上安全係數（暫定 10
+    倍）。目前只有 2884 一筆，相對誤差 1.5×10⁻⁵。
+  - 會被抓到的錯誤，差距都遠大於這個範圍：
+    - 配股單位差 1000 倍：2884 反推值變成 3.0，差 29.67。
+    - 現金股利欄位對錯：至少差一個 C 的量級，2884 是 1.19。
+  - 查完資料後，我會把 k
+    的數字、比對表、和「最小的現金股利會不會被範圍蓋掉」一起給你確認。
+
+  3. 預計新增和修改的檔案
+
+  檔案: 新增 calc/DividendDetailCheck.java
+  內容: 純計算。compare(前收, 減除股利參考價, C, S, ambiguous) 回傳
+    Comparison(result, 反推值, 列表值, 差距)；result 是
+    CONSISTENT／MISMATCH／NOT_COMPARABLE。除法先算到 10
+    位小數、HALF_UP，只是為了避免除不盡，不是官方的捨入；判斷時用上面的不對稱範
+  圍。缺任何一個值、ambiguous、或
+    1 + S/1000 ≤ 0 時，回 NOT_COMPARABLE
+  ────────────────────────────────────────
+  檔案: entity/DividendEvent.java
+  內容: 新增 checkDetail()：上市、detailStatus 是 FOUND、而且 source 是
+    OFFICIAL 時才比對，其他都是無法比對。ambiguous
+    的事件沒有存旗標，但會被存成 UNAVAILABLE，所以用「FOUND 但 source 不是
+    OFFICIAL」來判斷。只用已經存在的欄位，不新增欄位、不新增 Flyway
+  ────────────────────────────────────────
+  檔案: service/DividendEventWriter.java
+  內容: saveDetailResult 存完、狀態是 FOUND 時呼叫
+    checkDetail()。對不上就記一筆
+    WARN，內容是代號、除權息日、C、S、反推值、列表值、差距。這裡只有同步時才會呼
+  叫，打開頁面不會經過
+  ────────────────────────────────────────
+  檔案: 新增 service/DividendConsistencyService.java
+  內容: Set<LocalDate> unconfirmedExDates(String code)：用現有的
+    findByCodeInOrderByCodeAscExDateAscIdAsc
+    讀這檔的事件，挑出對不上的除權息日。只讀資料庫、不寫 log
+  ────────────────────────────────────────
+  檔案: dto/DividendRow.java
+  內容: 多一個 boolean unconfirmed。sourceLabel()
+    在「官方而且待確認」時回「官方（待確認）」
+  ────────────────────────────────────────
+  檔案: controller/HoldingWebController.java
+  內容: 建構子多注入 DividendConsistencyService。showDetail
+    取得待確認的日期，建 DividendRow 時帶進去
+  ────────────────────────────────────────
+  檔案: templates/holding-detail.html
+  內容: 來源欄在待確認時加一行小字：「明細和參考價對不上，請以券商入帳為準」
+
+  網頁的資料流：dividend_event 表 → DividendConsistencyService
+  回傳待確認的除權息日 → controller → DividendRow.unconfirmed → 模板。
+
+  不會動到的：DividendSourceRule、HoldingReplayCalculator、DividendDetail、/api/
+  v1 和 /api/v2 的
+  DTO，以及清單頁。股利、配股、損益的計算都不經過這次新增的程式碼。
+
+  4. 要加的測試（都不連網）
+
+  - 新增 calc/DividendDetailCheckTest：
+    - 2884、2330，以及這次查到的真實資料，結果都一致。
+    - 2330 用 HALF_UP 會錯、用 DOWN 會對的那個例子。
+    - 剛好在 −ε 和 0.01 + ε 的邊界上，以及剛好超過一點點的。
+    - S 差 1000 倍 → 對不上；C 欄位對錯（C 給 0，或給「每股認購金額」）→
+      對不上。
+    - 缺任何一個值、ambiguous → 無法比對。
+  - 新增 service/DividendEventWriterTest（@DataJpaTest）：對不上時記一筆
+    WARN，內容包含代號、日期和各個數字；一致時不記。抓 log 會用 Logback 的
+    ListAppender，不依賴 Spring Boot 4 的測試工具。
+  - controller/HoldingWebControllerTest：對不上的那一筆顯示「官方（待確認）」和
+    小字說明；一致的那一筆只顯示「官方」；清單頁不出現「待確認」。
+  - api/ApiV2ReadTest：同一檔持股裡有一筆對不上的事件時，dividends 的 JSON
+    和寫死的預期字串完全相同，不會多出欄位，數字和 source 也照常。
+
+  5. 文件草稿（同意後才寫入）
+
+  README.md 第 81 行「官方」下面加一行：
+    - 官方：官方公布的數字
+      - 官方（待確認）：上市股票的明細和證交所的「減除股利參考價」對不上，可能是
+  官方資料或本系統解析有誤。數字照常計入，但請以券商實際入帳為準；如果入帳金額不
+  同，請回報給我們
+
+  API.md 第 153 行（source 欄位）表格下方加一句：
+  -
+  網頁會在上市除權息的明細和參考價對不上時，把來源顯示成「官方（待確認）」。API
+  不提供這個欄位，數字和 `source` 照常回傳。
+
+  REVIEW.md「交卷後的修補」最後新增：
+  ### 上市除權息明細和列表參考價的一致性比對
+
+  交卷後我回顧時發現：上市事件只要查到明細，就完全採用明細的現金股利和配股，沒有
+  和列表交叉比對。如果是我們自己解析錯（欄位對錯、「每千股」和「每股」搞混、官方
+  改格式），系統不會發現，只會默默算出錯的股利。
+
+  我做的決定：
+  - 用證交所公布的公式，從明細反推「減除股利參考價」，和列表比對。對不上時只記 l
+  og、在網頁標記「官方（待確認）」，不自動修正：對不上時分不出是明細錯還是列表錯
+  - App 不顯示這個提示，因為要改 API 欄位
+  - 不新增資料表欄位，打開頁面時用已經存的值重新比對
+  - 誤差範圍用真實資料決定：實測發現官方的參考價是無條件捨去到 2 位（4,867
+  筆列表全部符合），明細和官方內部用的配股率也有極小的差距，所以範圍不對稱，並且
+  按股價比例放寬
+  如果查到的資料裡發現現有的解析錯誤，會另外列進「AI 犯過的錯」。目前沒有發現。
+
+  建議（未實作）
+
+  - 上櫃也做比對。上櫃列表本身就有現金股利和配股，可以和它自己的參考價比對。
+  - 清單頁也顯示「待確認」。
+  - 「股利資料更新中」的判斷改用 detailCandidates（上一次就列過）。
+  - DividendSourceRule 在有現金增資、沒有明細時，會從 dividendReference
+    估算配股率。這次確認官方是無條件捨去，所以估算值會稍微偏低（最多大約 0.01 ÷
+    參考價）。影響很小，要不要調整由你決定。
+
+  ---
+
+  請回覆兩件事：
+  1. 是否同意查詢上面那 10 筆明細？
+  2. 第 3～5
+     節的設計和草稿有沒有要調整的？誤差範圍的數字等查完資料後再請你確認。
+
+✻ Cooked for 5m 5s · done 下午5:53
+
+> 將你的提案以md檔的方式存在專案根目錄                                          
+
+● Write(PROPOSAL-dividend-detail-consistency.md)
+  ⎿  Wrote 132 lines to PROPOSAL-dividend-detail-consistency.md
+       1 # 提案：PR A 上市除權息「明細」和「列表參考價」的一致性比對
+       2 
+       3 - 提案日期：2026-12-06
+       4 - 狀態：提案中（尚未實作）。誤差範圍的數字要等查完官方明細後再決
+         定。
+       5 - 提案階段只有讀取，沒有改任何程式、沒有開或切換分支。
+       6 
+       7 ## 結論
+       8 
+       9 - **公式已查證**，和原本的理解一致：(前收 − C) ÷ (1 + S/1000)。
+     … +124 lines (~6 KB) (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 提案已經存在專案根目錄的 PROPOSAL-dividend-detail-consistency.md。內容和上一則
+  回覆相同，另外加了提案日期、狀態，以及另一份較舊的證交所 PDF 來源。
+
+  - 這個檔案目前沒有被 git 追蹤，我沒有 commit。
+  - 除了這個檔案，沒有改其他檔案。分支還在
+    master，osv-query.json、osv-result.json 沒動。
+  - 要不要 commit 進 repo，還是只留在本機，由你決定。如果要放進 repo，可以等 PR
+    A 實作時一起 commit，或之後刪掉。
+
+  接下來還需要你回覆兩件事（檔案最後的「待確認」也有列）：
+  1. 是否同意向官方查那 10 筆明細？
+  2. 第 3～5 節的設計和文件草稿有沒有要調整的？
+
+✻ Worked for 44s · done 下午5:58
+
+> 同意查詢提案列出的 10 筆明細，照你寫的規則進行（一次一個、間隔 3.2～5.8       
+  秒、被擋就停止、結果先存暫存資料夾）。                                        
+  查完後先回報，不要開始實作。回報時請一併處理以下幾點：                        
+                                                                                
+  1. 2884 的落差要先查清楚，再決定 k：                                          
+     - 從 src/test/resources 裡 2884 的原始明細                                 
+  JSON，列出「每千股無償配股」欄位的原始字串（不經過解析）。                    
+     - 確認我們的解析有沒有截掉小數（例如原始是 10.01524，解析後變成 10）。     
+     - 這次查到的 10 筆，也都列出 C、S 的原始字串和解析後的值。                 
+     - 如果發現解析截掉了小數，這是現有的解析錯誤，會影響配股的股數。先不要改， 
+  回報影響範圍（哪些類別、哪些計算），列進「AI                                  
+  犯過的錯」的草稿，並說明是在什麼時候寫錯的。                                  
+     - 如果原始資料本來就只有整數，就照你的提案，用按比例的誤差範圍。           
+  2. 比對表加上這 10 筆，以及根據結果提出的 k 和理由。                          
+     另外確認：股價最高的情況下，ε                                              
+  會不會大到蓋掉「現金股利欄位對錯」這種錯誤。請用 6669、6446、7610             
+  實際算一次。                                                                  
+  3. 「建議（未實作）」第 4 點請再確認方向：參考價被無條件捨去後比真實值小，用  
+  它反推配股率，我推算應該是偏高，不是偏低。                                    
+  4. README 草稿拿掉「如果入帳金額不同，請回報給我們」，因為目前沒有回報管道。  
+  只寫「請以券商實際入帳為準」。                                                
+  5. 小建議：showDetail                                                         
+  如果本來就有讀這檔的除權息事件，DividendConsistencyService                    
+  能不能直接沿用，避免多查一次？不容易的話維持原設計，說明原因就好。            
+                                                                                
+  其他的設計、測試和文件草稿都同意。誤差範圍的數字等你回報後再確認。            
+
+● 照規則開始查詢 10 筆明細。先確認我們解析明細數字的方式，同時準備查詢腳本。
+
+  Searched for 1 pattern, ran 1 shell command (ctrl+o to expand)
+
+● 解析時會保留原始字串的所有小數，不會截掉。2884
+  原始的「每千股無償配股」字串就是 "10 股"。接著在背景執行查詢腳本。
+
+  Made 1 scratchpad edit +26, ran 1 shell command (ctrl+o to expand)
+
+● 查詢在背景執行，大約 1 分鐘。這段時間先處理第 3 點和第 5
+  點。先看明細頁的資料是怎麼查出來的，確認能不能沿用已經讀出來的事件。
+
+  Searched for 1 pattern (ctrl+o to expand)
+
+● 我建議維持原設計：showDetail 拿到的 HoldingV2View 裡只有已轉成計算用 record
+  的事件，前收與明細原始值都不在裡面。要沿用的話得擴大這次修改範圍，而只有明細頁
+  會多查一次有索引的查詢，所以我不打算改，等查詢結果回來後再整理那 10 筆資料。 
+  · summary
+
+  Read 1 file (ctrl+o to expand)
+
+● 前 5 筆都回了 200 JSON，間隔落在 3.37～5.59 秒，符合規則。趁剩下 5
+  筆還在查，先寫分析程式：用 BigDecimal 算反推值、差距和相對誤差。
+
+  Made 1 scratchpad edit +41 (ctrl+o to expand)
+
+● 查詢還在進行（7/10 完成）。等背景工作結束的通知。
+
+✻ Cooked for 54s · done 下午6:02
+
+● Background command "Fetch 10 TWSE dividend details with random delays"
+  completed (exit code 0)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 10 筆都已查到，沒有被擋；明細的「每千股無償配股」只顯示到小數一位（例如 6669
+  為 1,982.8 股）。接下來我會用專案實際的解析程式碼跑這 10
+  個檔案，確認數值沒有被截掉。 · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 解析後的值和原始字串完全相同，沒有截掉小數。接著把這 12
+  筆的列表值和明細值放進分析程式，算出比對表。
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+● 分析完成，結果比預期清楚。現在整理回報；這段期間只有查詢和讀取，沒有改專案的任
+  何檔案。
+
+  結論
+
+  - 沒有解析錯誤。 證交所明細的「每千股無償配股」原始字串本身就只顯示到小數 1 
+    位（四捨五入），我們的解析完整保留了原始字串。2884
+    的落差來自官方的顯示精度，不是我們截掉小數。
+  - 12 筆真實資料裡，10 筆落在「無條件捨去」的範圍內。6446、7610 這 2 筆差距超出
+    0.01，原因同樣是配股數只顯示到 1 位小數。
+  - 原因找到了，所以誤差範圍可以由顯示精度推算出來，不必只靠經驗值。建議：ε ＝ 
+    0.01 ＋ 列表值 × 0.0001 ÷ (1 ＋ S/1000)。
+  - 第 3 點你說得對，是偏高，我提案裡寫錯了。
+
+  1. 2884 的落差和原始字串
+
+  查詢紀錄：10 筆都回 HTTP 200 JSON，沒有被擋，間隔 3.34～5.78 秒。檔案存在
+  C:\Users\Ping\AppData\Local\Temp\claude\s\270990731727\scratchpad\details\。
+
+  下表的「解析後」是用專案實際的 DividendParsing.parseDetailAmount
+  跑出來的，不是另外寫的程式：
+
+  ┌──────────────────┬─────────────────┬──────────┬────────────┬──────────┐
+  │       代號       │   C 原始字串    │ C 解析後 │ S 原始字串 │ S 解析後 │
+  ├──────────────────┼─────────────────┼──────────┼────────────┼──────────┤
+  │ 2884（測試資源） │ 1.2 元／股      │ 1.2      │ 10 股      │ 10       │
+  ├──────────────────┼─────────────────┼──────────┼────────────┼──────────┤
+  │ 2330（測試資源） │ 4.50002 元／股  │ 4.50002  │ 0 股       │ 0        │
+  ├──────────────────┼─────────────────┼──────────┼────────────┼──────────┤
+  │ 1519             │ 6 元／股        │ 6        │ 100 股     │ 100      │
+  ├──────────────────┼─────────────────┼──────────┼────────────┼──────────┤
+  │ 1808             │ 3 元／股        │ 3        │ 1,200 股   │ 1200     │
+  ├──────────────────┼─────────────────┼──────────┼────────────┼──────────┤
+  │ 3056             │ 4.1 元／股      │ 4.1      │ 410 股     │ 410      │
+  ├──────────────────┼─────────────────┼──────────┼────────────┼──────────┤
+  │ 2597             │ 0 元／股        │ 0        │ 400 股     │ 400      │
+  ├──────────────────┼─────────────────┼──────────┼────────────┼──────────┤
+  │ 6446             │ 1.490152 元／股 │ 1.490152 │ 109.3 股   │ 109.3    │
+  ├──────────────────┼─────────────────┼──────────┼────────────┼──────────┤
+  │ 6669             │ 0 元／股        │ 0        │ 1,982.8 股 │ 1982.8   │
+  ├──────────────────┼─────────────────┼──────────┼────────────┼──────────┤
+  │ 7610             │ 0.5 元／股      │ 0.5      │ 200.1 股   │ 200.1    │
+  ├──────────────────┼─────────────────┼──────────┼────────────┼──────────┤
+  │ 2614             │ 0.4 元／股      │ 0.4      │ 80 股      │ 80       │
+  ├──────────────────┼─────────────────┼──────────┼────────────┼──────────┤
+  │ 6191             │ 3.010103 元／股 │ 3.010103 │ 0 股       │ 0        │
+  ├──────────────────┼─────────────────┼──────────┼────────────┼──────────┤
+  │ 3311             │ 0 元／股        │ 0        │ 0 股       │ 0        │
+  └──────────────────┴─────────────────┴──────────┴────────────┴──────────┘
+
+  判斷：原始資料本來就只到小數 1 位，所以照原提案用按比例的誤差範圍。
+
+  用列表的「權值+息值」還原官方實際用的配股率，可以看出明細是把真實值四捨五入到
+  1 位小數：
+
+  ┌──────┬────────────────────────┬───────────────────────────────────────┐
+  │ 代號 │ 官方實際用的 S（反推） │               明細顯示                │
+  ├──────┼────────────────────────┼───────────────────────────────────────┤
+  │ 2884 │ 約 10.015              │ 10                                    │
+  ├──────┼────────────────────────┼───────────────────────────────────────┤
+  │ 6446 │ 約 109.278             │ 109.3（往上進位，所以不是無條件捨去） │
+  ├──────┼────────────────────────┼───────────────────────────────────────┤
+  │ 6669 │ 約 1,982.797           │ 1,982.8                               │
+  └──────┴────────────────────────┴───────────────────────────────────────┘
+
+  2. 比對表（12 筆）
+
+  「差距」＝ 反推值 − 列表值。數字完全相同時，差距應該在 [0, 0.01)。
+
+  代號: 2884
+  類型: 權息
+  前收: 34.20
+  C: 1.2
+  S: 10
+  反推值: 32.673267
+  列表值: 32.67
+  差距: +0.003267
+  反推 − 官方完整值: +0.000489
+  相對誤差: 1.5×10⁻⁵
+  建議的 ε: 0.0132
+  結果: 一致
+  ────────────────────────────────────────
+  代號: 2330
+  類型: 息
+  前收: 1,065.00
+  C: 4.50002
+  S: 0
+  反推值: 1,060.499980
+  列表值: 1,060.49
+  差距: +0.009980
+  反推 − 官方完整值: 0
+  相對誤差: 0
+  建議的 ε: 0.1160
+  結果: 一致
+  ────────────────────────────────────────
+  代號: 1519
+  類型: 權息、高價
+  前收: 940.00
+  C: 6
+  S: 100
+  反推值: 849.090909
+  列表值: 849.09
+  差距: +0.000909
+  反推 − 官方完整值: 0
+  相對誤差: ≈0
+  建議的 ε: 0.0872
+  結果: 一致
+  ────────────────────────────────────────
+  代號: 1808
+  類型: 權息、高配股
+  前收: 119.50
+  C: 3
+  S: 1,200
+  反推值: 52.954545
+  列表值: 52.95
+  差距: +0.004545
+  反推 − 官方完整值: 0
+  相對誤差: ≈0
+  建議的 ε: 0.0124
+  結果: 一致
+  ────────────────────────────────────────
+  代號: 3056
+  類型: 權息、高配股
+  前收: 48.00
+  C: 4.1
+  S: 410
+  反推值: 31.134752
+  列表值: 31.13
+  差距: +0.004752
+  反推 − 官方完整值: +0.000001
+  相對誤差: ≈0
+  建議的 ε: 0.0122
+  結果: 一致
+  ────────────────────────────────────────
+  代號: 2597
+  類型: 權
+  前收: 202.00
+  C: 0
+  S: 400
+  反推值: 144.285714
+  列表值: 144.28
+  差距: +0.005714
+  反推 − 官方完整值: 0
+  相對誤差: ≈0
+  建議的 ε: 0.0203
+  結果: 一致
+  ────────────────────────────────────────
+  代號: 6446
+  類型: 權息、高價
+  前收: 1,530.00
+  C: 1.490152
+  S: 109.3
+  反推值: 1,377.904848
+  列表值: 1,377.93
+  差距: −0.025152
+  反推 − 官方完整值: −0.027538
+  相對誤差: −2.0×10⁻⁵
+  建議的 ε: 0.1342
+  結果: 一致
+  ────────────────────────────────────────
+  代號: 6669
+  類型: 權、最高價、最高配股
+  前收: 7,800.00
+  C: 0
+  S: 1,982.8
+  反推值: 2,614.992624
+  列表值: 2,614.99
+  差距: +0.002624
+  反推 − 官方完整值: −0.004734
+  相對誤差: −1.8×10⁻⁶
+  建議的 ε: 0.0977
+  結果: 一致
+  ────────────────────────────────────────
+  代號: 7610
+  類型: 有現金增資、高價
+  前收: 2,650.00
+  C: 0.5
+  S: 200.1
+  反推值: 2,207.732689
+  列表值: 2,207.80
+  差距: −0.067311
+  反推 − 官方完整值: （有增資，無法還原）
+  相對誤差: 約 −3.0×10⁻⁵
+  建議的 ε: 0.1940
+  結果: 一致
+  ────────────────────────────────────────
+  代號: 2614
+  類型: 有現金增資
+  前收: 19.10
+  C: 0.4
+  S: 80
+  反推值: 17.314815
+  列表值: 17.31
+  差距: +0.004815
+  反推 − 官方完整值: —
+  相對誤差: —
+  建議的 ε: 0.0115
+  結果: 一致
+  ────────────────────────────────────────
+  代號: 6191
+  類型: 有現金增資
+  前收: 91.90
+  C: 3.010103
+  S: 0
+  反推值: 88.889897
+  列表值: 88.88
+  差距: +0.009897
+  反推 − 官方完整值: —
+  相對誤差: —
+  建議的 ε: 0.0189
+  結果: 一致
+  ────────────────────────────────────────
+  代號: 3311
+  類型: 只有現金增資
+  前收: 38.00
+  C: 0
+  S: 0
+  反推值: 38.000000
+  列表值: 38.00
+  差距: 0
+  反推 − 官方完整值: —
+  相對誤差: —
+  建議的 ε: 0.0138
+  結果: 一致
+
+  - 有現金增資的 2614、6191、3311，差距都在 [0,
+    0.01)。這確認了減除股利參考價不受現金增資影響，可以照樣比對。
+  - 如果用最嚴格的規則（差距必須在 [0, 0.01)），6446 和 7610 會被誤判成對不上。
+
+  建議的誤差範圍和理由
+
+  判定一致：−ε ≤ 差距 < 0.01 ＋ ε，其中 ε ＝ 0.01 ＋ 列表值 × 0.0001 ÷ (1 ＋ 
+  S/1000)
+
+  - 為什麼是 0.0001：明細的 S 最多因為四捨五入差 0.05‰，配股率 (1 + S/1000)
+    最多差 0.00005，所以參考價的相對誤差最多是 0.00005 ÷ (1 + S/1000)。取 2
+    倍當作安全係數。實測最大的相對誤差是 7610 的 3.0×10⁻⁵，還在理論上限 5×10⁻⁵
+    以內。
+  - 為什麼除以 (1 + S/1000)：配股越多，同樣 0.05‰
+    的顯示誤差對參考價的影響越小。所以 6669 的 ε 只要
+    0.098。如果用提案原本的「列表值 × k」，6669 的 ε 會是 0.26。
+  - 為什麼加上固定的 0.01：保留一個列表單位的餘裕，涵蓋 C 只顯示到 6
+    位小數等其他微小的捨入。
+  - 餘裕：6446 實際差距 −0.025，下限是 −0.134；7610 實際差距 −0.067，下限是
+    −0.194。兩筆離邊界都還有 2～5 倍的空間。
+
+  股價最高時，ε 會不會蓋掉「現金股利欄位對錯」
+
+  C 錯了 ΔC 元，差距會跟著變動 ΔC ÷ (1 +
+  S/1000)。不論原本的差距落在範圍的哪裡，只要 |ΔC| ≥ (2ε ＋ 0.01) × (1 +
+  S/1000)，一定會被判成對不上。
+
+  代號: 6669
+  ε: 0.098
+  一定抓得到的 C 錯誤: ≥ 0.61 元
+  實際模擬：C 讀成 0: 真實 C 本來就是 0，讀成 0 不會影響數字
+  實際模擬：C 讀成「每股認購金額」: 認購金額也是 0，同上
+  ────────────────────────────────────────
+  代號: 6446
+  ε: 0.134
+  一定抓得到的 C 錯誤: ≥ 0.31 元
+  實際模擬：C 讀成 0: 差距 −0.025 → +1.318，超過上限 0.144 → 抓得到
+  實際模擬：C 讀成「每股認購金額」: 認購金額是 0，同左，抓得到
+  ────────────────────────────────────────
+  代號: 7610
+  ε: 0.194
+  一定抓得到的 C 錯誤: ≥ 0.48 元
+  實際模擬：C 讀成 0: 差距 −0.067 → +0.350，超過上限 0.204 → 抓得到（餘裕
+    0.15）
+  實際模擬：C 讀成「每股認購金額」: 1,400 元 → 差距約 1,167 → 抓得到
+
+  限制：高價、高配股的股票，每股 0.6 元以下的現金股利錯誤不保證抓得到。依配股率
+  換算，這種錯誤占股價不到萬分之一，但對使用者來說可能是幾百元。
+
+  更緊的範圍會讓 6446、7610 這種正常資料被誤判，所以我建議接受這個限制，並在
+  REVIEW 裡寫明。配股單位差 1000
+  倍、欄位整個對錯這類解析錯誤，差距都在數十元以上，一定抓得到。
+
+  3. 偏差的方向：你說得對，是偏高
+
+  我在提案裡寫「偏低」是錯的。依第 1 節第 7 點主動說明如下：
+
+  - 估算公式：S ＝ (前收 ÷ 減除股利參考價 − 1) × 1000。
+  - 列表值是無條件捨去的，所以 ≤
+    真實值。分母變小，商就變大，估算出來的配股率偏高。
+  - 幅度：(1 + S/1000) 最多高估約 0.01 ÷ 參考價，例如參考價 30 元時大約
+    0.033%。只影響「上市、只除權、有現金增資、沒有明細」這種情況（DividendSource
+    Rule.resolveStockOnly 最後一個分支），來源會標成「估算」。
+
+  這是提案階段的錯誤，還沒有寫進程式碼。要不要記進 REVIEW 的「AI
+  犯過的錯」，由你決定。
+
+  4. README 草稿（已修改）
+
+    - 官方：官方公布的數字
+      - 官方（待確認）：上市股票的明細和證交所的「減除股利參考價」對不上，可能是
+  官方資料或本系統解析有誤。數字照常計入，請以券商實際入帳為準
+
+  5. showDetail 能不能沿用已經讀出的事件
+
+  建議維持原設計。 showDetail 拿到的 HoldingV2View 裡，事件已經被
+  DatabaseDividendEventProvider 轉成 DividendEventInput。這個 record
+  只有除權息日、種類、採用的 C、S 和來源，前收、參考價、明細的原始值都不在裡面。
+
+  要沿用的話，有兩種改法：
+  - 在 DividendEventInput／DividendDetail 加欄位：這兩個是計算核心和 /api/v2
+    共用的 record，有 8 處建構子呼叫要改。
+  - 讓 provider 和 HoldingV2View
+    多帶一份比對結果：清單頁、/api/v2、寫入後的回應也會一起多算。
+
+  兩種都會讓「API、計算不變」的範圍變大、更難驗證。原設計多出來的只是一個用代號
+  查、有索引（idx_dividend_event_code_date）的查詢，而且只有明細頁會查。
+
+  需要你決定的事
+
+  1. 誤差範圍：同意 ε ＝ 0.01 ＋ 列表值 × 0.0001 ÷ (1 ＋ S/1000) 嗎？
+  2. 測試資料：建議把這次的 10 個 JSON 放進
+     src/test/resources/dividends/，測試會用專案真正的 client
+     解析它們，並在該資料夾的 README.md 表格加 10 列（取得時間 2026-12-06
+     18:02、來源網址）。這也是文件，同意後才寫入。
+  3. REVIEW 草稿要不要補兩點？
+     - 「我做的決定」補上：誤差範圍由明細的顯示精度推算，高價、高配股時，每股
+       0.6 元以下的現金股利錯誤不保證抓得到。
+     - 第 3 點「偏高寫成偏低」要不要列進「AI 犯過的錯」。
+  4. 要不要把這份回報更新進 PROPOSAL-dividend-detail-consistency.md？
+
+  建議（未實作）
+
+  - 明細的 S 只顯示到 1 位小數，所以我們算出來的配股股數，理論上可能和實際入帳差
+    1 股。例如 6446 每千股實際約 109.278 股、明細顯示 109.3：持有 1,000
+    股時，兩種都是 109 股；持股很多時，偶爾可能差 1
+    股。這是官方資料精度的限制，不是解析錯誤，要不要在 README 說明由你決定。
+  - 其他照之前列的：上櫃也做比對、清單頁也顯示、「股利資料更新中」改用
+    detailCandidates、DividendSourceRule 估算的配股偏高（方向已更正）。
+
+✻ Crunched for 2m 14s · done 下午6:05
+
+> 將測試報告也更新到md檔，包含這次你的回覆和需要討論的部分                      
+
+  Read 1 file (ctrl+o to expand)
+● Update(PROPOSAL-dividend-detail-consistency.md)
+  ⎿  Added 2 lines, removed 1 line
+      1  # 提案：PR A 上市除權息「明細」和「列表參考價」的一致性比對
+      2 
+      3  - 提案日期：2026-12-06
+      4 -- 狀態：提案中（尚未實作）。誤差範圍的數字要等查完官方明細後再決
+        -定。                                                            
+      4 +- 狀態：提案中（尚未實作）。第 1～5 節是第一輪提案；已同意查詢 1
+        +0 筆明細，查詢結果和誤差範圍的建議在最後的「第二輪：查詢結果與回
+        +覆」。                                                          
+      5 +- 第一輪的設計、測試和文件草稿已同意，誤差範圍的數字等第二輪確認
+        +。第二輪更正或取代第一輪的地方，在原文標了「（第二輪已更新）」。
+      6  - 提案階段只有讀取，沒有改任何程式、沒有開或切換分支。
+      7 
+      8  ## 結論
+
+● Update(PROPOSAL-dividend-detail-consistency.md)
+  ⎿  Added 1 line, removed 1 line
+      56 
+      57  前 6 筆沒有現金增資，可以用列表的「權值+息值」還原官方完整值，
+          量出明細和官方之間的相對誤差。後 4 筆用來確認「有現金增資時，減
+          除股利參考價不受增資影響」。
+      58 
+      59 -### 誤差範圍（暫定，查完再定數字）                             
+      59 +### 誤差範圍（暫定，查完再定數字）（第二輪已更新：公式改成 ε ＝
+         + 0.01 ＋ 列表值 × 0.0001 ÷ (1 ＋ S/1000)，見第二輪第 2 節）    
+      60 
+      61  - 判定一致：**−ε ≤ 差距 < 0.01 + ε**，其中 ε ＝ max(0.01, 列表
+          值 × k)。
+      62  - k 取查到的資料裡「反推 − 官方完整值」的最大相對誤差，再乘上安
+          全係數（暫定 10 倍）。目前只有 2884 一筆，相對誤差 1.5×10⁻⁵。
+
+● Update(PROPOSAL-dividend-detail-consistency.md)
+  ⎿  Added 2 lines, removed 2 lines
+       95 
+       96  ## 5. 文件草稿（同意後才寫入）
+       97 
+       98 -**README.md 第 81 行「官方」下面加一行：**                    
+       98 +**README.md 第 81 行「官方」下面加一行：**（第二輪已更新：拿掉
+          +「請回報給我們」，因為目前沒有回報管道）                      
+       99  ```markdown
+      100    - 官方：官方公布的數字
+      101 -    - 官方（待確認）：上市股票的明細和證交所的「減除股利參考價
+          -」對不上，可能是官方資料或本系統解析有誤。數字照常計入，但請以
+          -券商實際入帳為準；如果入帳金額不同，請回報給我們              
+      101 +    - 官方（待確認）：上市股票的明細和證交所的「減除股利參考價
+          +」對不上，可能是官方資料或本系統解析有誤。數字照常計入，請以券
+          +商實際入帳為準                                                
+      102  ```
+      103 
+      104  **API.md 第 153 行（`source` 欄位）表格下方加一句：**
+
+● Update(PROPOSAL-dividend-detail-consistency.md)
+  ⎿  Added 147 lines, removed 4 lines
+      125  - 上櫃也做比對。上櫃列表本身就有現金股利和配股，可以和它自己的
+           參考價比對。
+      126  - 清單頁也顯示「待確認」。
+      127  - 「股利資料更新中」的判斷改用 `detailCandidates`。
+      128 -- `DividendSourceRule` 在有現金增資、沒有明細時，會從 `dividen
+          -dReference` 估算配股率。這次確認官方是無條件捨去，所以估算值會
+          -稍微偏低（最多大約 0.01 ÷ 參考價）。影響很小，要不要調整另外決
+          -定。                                                          
+      128 +- `DividendSourceRule` 在有現金增資、沒有明細時，會從 `dividen
+          +dReference` 估算配股率。這次確認官方是無條件捨去，所以估算值會
+          +稍微~~偏低~~**偏高**（最多大約 0.01 ÷ 參考價）。影響很小，要不
+          +要調整另外決定。（第二輪已更正方向，見第二輪第 3 節）         
+      129 
+      130 -## 待確認                                                     
+      130 +## 第一輪的待確認（已回覆）                                   
+      131 
+      132 -1. 是否同意查詢上面那 10 筆明細？                             
+      133 -2. 第 3～5 節的設計和草稿有沒有要調整的？誤差範圍的數字等查完 
+          -資料後再確認。                                                
+      132 +1. 是否同意查詢上面那 10 筆明細？→ **已同意**（一次一個、間隔 
+          +3.2～5.8 秒、被擋就停止、結果先存暫存資料夾）。               
+      133 +2. 第 3～5 節的設計和草稿有沒有要調整的？→ **其他都同意**；REA
+          +DME 草稿拿掉「請回報給我們」；誤差範圍的數字等第二輪確認。    
+      134 +                                                              
+      135 +---                                                           
+      136 +                                                              
+      137 +# 第二輪：查詢結果與回覆（2026-12-06）                        
+      138 +                                                              
+      139 +這一輪回覆第一輪之後提出的 5 點：                             
+      140 +1. 先查清楚 2884 的落差，確認解析有沒有截掉小數；10 筆都列出 C
+          +、S 的原始字串和解析後的值。                                  
+      141 +2. 比對表加上 10 筆，提出 k 和理由；用 6669、6446、7610 確認 ε
+          + 會不會蓋掉「現金股利欄位對錯」。                             
+      142 +3. 確認「估算配股率」偏差的方向。                             
+      143 +4. README 草稿拿掉「請回報給我們」。                          
+      144 +5. showDetail 能不能沿用已經讀出來的事件。                    
+      145 +                                                              
+      146 +這一輪只有查詢和讀取，沒有改專案的任何檔案（除了這份提案文件）
+          +。                                                            
+      147 +                                                              
+      148 +## 結論                                                       
+      149 +                                                              
+      150 +- **沒有解析錯誤。** 證交所明細的「每千股無償配股」原始字串** 
+          +本身就只顯示到小數 1 位**（四捨五入），我們的解析完整保留了原 
+          +始字串。2884 的落差來自官方的顯示精度，不是我們截掉小數。     
+      151 +- 12 筆真實資料裡，10 筆落在「無條件捨去」的範圍內。6446、7610
+          + 這 2 筆差距超出 0.01，原因同樣是配股數只顯示到 1 位小數。    
+      152 +- 原因找到了，所以誤差範圍可以**由顯示精度推算出來**，不必只靠
+          +經驗值。建議：**ε ＝ 0.01 ＋ 列表值 × 0.0001 ÷ (1 ＋ S/1000)**
+          +。                                                            
+      153 +- 第 3 點的方向是**偏高**，第一輪提案寫成「偏低」是錯的。     
+      154 +                                                              
+      155 +## 1. 2884 的落差和原始字串                                   
+      156 +                                                              
+      157 +**查詢紀錄**：2026-12-06 18:02:04～18:02:49（台北），10 個請求
+          +都回 HTTP 200、`application/json`，沒有被擋。間隔 3.34～5.78  
+          +秒，一次一個。                                                
+      158 +                                                              
+      159 +- API：`https://www.twse.com.tw/rwd/zh/exRight/TWT49UDetail?ST
+          +K_NO=代號&T1=yyyyMMdd&response=json`                          
+      160 +- 檔案存在暫存資料夾 `C:\Users\Ping\AppData\Local\Temp\claude\
+          +s\270990731727\scratchpad\details\`，還沒放進專案。           
+      161 +                                                              
+      162 +下表的「解析後」是用專案實際的 `DividendParsing.parseDetailAmo
+          +unt` 跑出來的，不是另外寫的程式。它的正規表示式 `(\d+(?:\.\d+)
+          +?)` 會保留全部小數，千分位逗號在比對前就先去掉：              
+      163 +                                                              
+      164 +| 代號 | 除權息日 | C 原始字串 | C 解析後 | S 原始字串 | S 解 
+          +析後 |                                                        
+      165 +|---|---|---|---|---|---|                                     
+      166 +| 2884（測試資源） | 2025-07-22 | `1.2 元／股` | 1.2 | `10 股`
+          + | 10 |                                                       
+      167 +| 2330（測試資源） | 2025-06-12 | `4.50002 元／股` | 4.50002 |
+          + `0 股` | 0 |                                                 
+      168 +| 1519 | 2024-07-25 | `6 元／股` | 6 | `100 股` | 100 |       
+      169 +| 1808 | 2024-09-26 | `3 元／股` | 3 | `1,200 股` | 1200 |    
+      170 +| 3056 | 2023-08-18 | `4.1 元／股` | 4.1 | `410 股` | 410 |   
+      171 +| 2597 | 2024-08-14 | `0 元／股` | 0 | `400 股` | 400 |       
+      172 +| 6446 | 2026-07-09 | `1.490152 元／股` | 1.490152 | `109.3 股
+          +` | 109.3 |                                                   
+      173 +| 6669 | 2026-09-02 | `0 元／股` | 0 | `1,982.8 股` | 1982.8 |
+      174 +| 7610 | 2026-07-13 | `0.5 元／股` | 0.5 | `200.1 股` | 200.1 
+          +|                                                             
+      175 +| 2614 | 2026-10-06 | `0.4 元／股` | 0.4 | `80 股` | 80 |     
+      176 +| 6191 | 2025-07-18 | `3.010103 元／股` | 3.010103 | `0 股` | 
+          +0 |                                                           
+      177 +| 3311 | 2025-06-19 | `0 元／股` | 0 | `0 股` | 0 |           
+      178 +                                                              
+      179 +**判斷：原始資料本來就只到小數 1 位**，所以照原提案用按比例的 
+          +誤差範圍，不列「AI 犯過的錯」。                               
+      180 +                                                              
+      181 +用列表的「權值+息值」還原官方實際用的配股率，可以看出明細是把 
+          +真實值四捨五入到 1 位小數：                                   
+      182 +                                                              
+      183 +| 代號 | 官方實際用的 S（反推） | 明細顯示 |                  
+      184 +|---|---|---|                                                 
+      185 +| 2884 | 約 10.015 | `10` |                                   
+      186 +| 6446 | 約 109.278 | `109.3`（往上進位，所以不是無條件捨去） 
+          +|                                                             
+      187 +| 6669 | 約 1,982.797 | `1,982.8` |                           
+      188 +                                                              
+      189 +## 2. 比對表（12 筆）與誤差範圍                               
+      190 +                                                              
+      191 +「差距」＝ 反推值 − 列表值。數字完全相同時，因為官方是無條件捨
+          +去，差距應該在 [0, 0.01)。「官方完整值」＝ 前收 − 權值+息值（6
+          + 位小數），只有沒有現金增資時才能還原。                       
+      192 +                                                              
+      193 +| 代號 | 類型 | 前收 | C | S | 反推值 | 列表值 | 差距 | 反推 −
+          + 官方完整值 | 相對誤差 | 建議的 ε | 結果 |                    
+      194 +|---|---|---|---|---|---|---|---|---|---|---|---|             
+      195 +| 2884 | 權息 | 34.20 | 1.2 | 10 | 32.673267 | 32.67 | +0.0032
+          +67 | +0.000489 | 1.5×10⁻⁵ | 0.0132 | 一致 |                   
+      196 +| 2330 | 息 | 1,065.00 | 4.50002 | 0 | 1,060.499980 | 1,060.49
+          + | +0.009980 | 0 | 0 | 0.1160 | 一致 |                        
+      197 +| 1519 | 權息、高價 | 940.00 | 6 | 100 | 849.090909 | 849.09 |
+          + +0.000909 | 0 | ≈0 | 0.0872 | 一致 |                         
+      198 +| 1808 | 權息、高配股 | 119.50 | 3 | 1,200 | 52.954545 | 52.95
+          + | +0.004545 | 0 | ≈0 | 0.0124 | 一致 |                       
+      199 +| 3056 | 權息、高配股 | 48.00 | 4.1 | 410 | 31.134752 | 31.13 
+          +| +0.004752 | +0.000001 | ≈0 | 0.0122 | 一致 |                
+      200 +| 2597 | 權 | 202.00 | 0 | 400 | 144.285714 | 144.28 | +0.0057
+          +14 | 0 | ≈0 | 0.0203 | 一致 |                                 
+      201 +| **6446** | 權息、高價 | 1,530.00 | 1.490152 | 109.3 | 1,377.
+          +904848 | 1,377.93 | **−0.025152** | −0.027538 | −2.0×10⁻⁵ | 0.
+          +1342 | 一致 |                                                 
+      202 +| 6669 | 權、最高價、最高配股 | 7,800.00 | 0 | 1,982.8 | 2,614
+          +.992624 | 2,614.99 | +0.002624 | −0.004734 | −1.8×10⁻⁶ | 0.097
+          +7 | 一致 |                                                    
+      203 +| **7610** | 有現金增資、高價 | 2,650.00 | 0.5 | 200.1 | 2,207
+          +.732689 | 2,207.80 | **−0.067311** | （有增資，無法還原） | 約
+          + −3.0×10⁻⁵ | 0.1940 | 一致 |                                  
+      204 +| 2614 | 有現金增資 | 19.10 | 0.4 | 80 | 17.314815 | 17.31 | +
+          +0.004815 | — | — | 0.0115 | 一致 |                            
+      205 +| 6191 | 有現金增資 | 91.90 | 3.010103 | 0 | 88.889897 | 88.88
+          + | +0.009897 | — | — | 0.0189 | 一致 |                        
+      206 +| 3311 | 只有現金增資 | 38.00 | 0 | 0 | 38.000000 | 38.00 | 0 
+          +| — | — | 0.0138 | 一致 |                                     
+      207 +                                                              
+      208 +- 有現金增資的 2614、6191、3311，差距都在 [0, 0.01)。這確認了*
+          +*減除股利參考價不受現金增資影響**，可以照樣比對。             
+      209 +- 如果用最嚴格的規則（差距必須在 [0, 0.01)），6446 和 7610 會 
+          +被誤判成對不上。                                              
+      210 +                                                              
+      211 +### 建議的誤差範圍和理由                                      
+      212 +                                                              
+      213 +**判定一致：−ε ≤ 差距 < 0.01 ＋ ε，其中 ε ＝ 0.01 ＋ 列表值 × 
+          +0.0001 ÷ (1 ＋ S/1000)**                                      
+      214 +                                                              
+      215 +- **為什麼是 0.0001**：明細的 S 最多因為四捨五入差 0.05‰，配股
+          +率 (1 + S/1000) 最多差 0.00005，所以參考價的相對誤差最多是 0.0
+          +0005 ÷ (1 + S/1000)。取 2 倍當作安全係數。實測最大的相對誤差是
+          + 7610 的 3.0×10⁻⁵，還在理論上限 5×10⁻⁵ 以內。                 
+      216 +- **為什麼除以 (1 + S/1000)**：配股越多，同樣 0.05‰ 的顯示誤差
+          +對參考價的影響越小。所以 6669 的 ε 只要 0.098。如果用第一輪的 
+          +「列表值 × k」，6669 的 ε 會是 0.26。                         
+      217 +- **為什麼加上固定的 0.01**：保留一個列表單位的餘裕，涵蓋 C 只
+          +顯示到 6 位小數等其他微小的捨入。                             
+      218 +- **餘裕**：6446 實際差距 −0.025，下限是 −0.134；7610 實際差距
+          + −0.067，下限是 −0.194。兩筆離邊界都還有 2～5 倍的空間。      
+      219 +                                                              
+      220 +### 股價最高時，ε 會不會蓋掉「現金股利欄位對錯」              
+      221 +                                                              
+      222 +C 錯了 ΔC 元，差距會跟著變動 ΔC ÷ (1 + S/1000)。不論原本的差距
+          +落在範圍的哪裡，只要 |ΔC| ≥ (2ε ＋ 0.01) × (1 + S/1000)，**一 
+          +定**會被判成對不上。                                          
+      223 +                                                              
+      224 +| 代號 | ε | 一定抓得到的 C 錯誤 | 實際模擬：C 讀成 0 | 實際模
+          +擬：C 讀成「每股認購金額」 |                                  
+      225 +|---|---|---|---|---|                                         
+      226 +| 6669 | 0.098 | ≥ 0.61 元 | 真實 C 本來就是 0，讀成 0 不會影 
+          +響數字 | 認購金額也是 0，同上 |                               
+      227 +| 6446 | 0.134 | ≥ 0.31 元 | 差距 −0.025 → **+1.318**，超過上 
+          +限 0.144 → **抓得到** | 認購金額是 0，同左，**抓得到** |      
+      228 +| 7610 | 0.194 | ≥ 0.48 元 | 差距 −0.067 → **+0.350**，超過上 
+          +限 0.204 → **抓得到**（餘裕 0.15） | 1,400 元 → 差距約 1,167 →
+          + **抓得到** |                                                 
+      229 +                                                              
+      230 +**限制**：高價、高配股的股票，**每股 0.6 元以下的現金股利錯誤 
+          +不保證抓得到**。依配股率換算，這種錯誤占股價不到萬分之一，但對
+          +使用者來說可能是幾百元。                                      
+      231 +                                                              
+      232 +更緊的範圍會讓 6446、7610 這種正常資料被誤判，所以建議接受這個
+          +限制，並在 REVIEW 裡寫明。配股單位差 1000 倍、欄位整個對錯這類
+          +解析錯誤，差距都在數十元以上，一定抓得到。                    
+      233 +                                                              
+      234 +## 3. 偏差的方向：是偏高（第一輪寫錯）                        
+      235 +                                                              
+      236 +第一輪提案寫「偏低」是錯的（依 CLAUDE.md 第 1 節第 7 點主動說 
+          +明）：                                                        
+      237 +                                                              
+      238 +- 估算公式：S ＝ (前收 ÷ 減除股利參考價 − 1) × 1000。         
+      239 +- 列表值是無條件捨去的，所以 ≤ 真實值。分母變小，商就變大，** 
+          +估算出來的配股率偏高**。                                      
+      240 +- 幅度：(1 + S/1000) 最多高估約 0.01 ÷ 參考價，例如參考價 30  
+          +元時大約 0.033%。只影響「上市、只除權、有現金增資、沒有明細」 
+          +這種情況（`DividendSourceRule.resolveStockOnly` 最後一個分支）
+          +，來源會標成「估算」。                                        
+      241 +                                                              
+      242 +這是提案階段的錯誤，還沒有寫進程式碼。要不要記進 REVIEW 的「AI
+          + 犯過的錯」，待決定（見下方「需要討論的部分」）。             
+      243 +                                                              
+      244 +## 4. README 草稿（已修改）                                   
+      245 +                                                              
+      246 +已拿掉「如果入帳金額不同，請回報給我們」，第 5 節的草稿也同步 
+          +更新：                                                        
+      247 +                                                              
+      248 +```markdown                                                   
+      249 +  - 官方：官方公布的數字                                      
+      250 +    - 官方（待確認）：上市股票的明細和證交所的「減除股利參考價
+          +」對不上，可能是官方資料或本系統解析有誤。數字照常計入，請以券
+          +商實際入帳為準                                                
+      251 +```                                                           
+      252 +                                                              
+      253 +## 5. showDetail 能不能沿用已經讀出的事件                     
+      254 +                                                              
+      255 +**建議維持原設計（另外用 `DividendConsistencyService` 查一次）
+          +。**                                                          
+      256 +                                                              
+      257 +`showDetail` 拿到的 `HoldingV2View` 是 `HoldingV2QueryService`
+          + 組出來的。裡面的事件已經被 `DatabaseDividendEventProvider` 轉
+          +成 `DividendEventInput`，這個 record 只有除權息日、種類、採用 
+          +的 C、S 和來源，前收、參考價、明細的原始值都不在裡面。        
+      258 +                                                              
+      259 +要沿用的話，有兩種改法：                                      
+      260 +- 在 `DividendEventInput`／`DividendDetail` 加欄位：這兩個是計
+          +算核心和 `/api/v2` 共用的 record，有 8 處建構子呼叫要改。     
+      261 +- 讓 provider 和 `HoldingV2View` 多帶一份比對結果：清單頁、`/a
+          +pi/v2`、寫入後的回應也會一起多算。                            
+      262 +                                                              
+      263 +兩種都會讓「API、計算不變」的範圍變大、更難驗證。原設計多出來 
+          +的只是一個用代號查、有索引（`idx_dividend_event_code_date`）的
+          +查詢，而且只有明細頁會查。                                    
+      264 +                                                              
+      265 +## 需要討論的部分                                             
+      266 +                                                              
+      267 +1. **誤差範圍**：同意 ε ＝ 0.01 ＋ 列表值 × 0.0001 ÷ (1 ＋ S/1
+          +000) 嗎？判定一致的條件是 −ε ≤ 差距 < 0.01 ＋ ε。             
+      268 +2. **測試資料**：建議把這次的 10 個 JSON 放進 `src/test/resour
+          +ces/dividends/`，測試會用專案真正的 client 解析它們，並在該資 
+          +料夾的 `README.md` 表格加 10 列（取得時間 2026-12-06 18:02、來
+          +源網址）。這也是文件，同意後才寫入。                          
+      269 +3. **REVIEW 草稿**要不要補兩點？                              
+      270 +   - 「我做的決定」補上：誤差範圍由明細的顯示精度推算，高價、 
+          +高配股時，每股 0.6 元以下的現金股利錯誤不保證抓得到。         
+      271 +   - 第 3 節「偏高寫成偏低」要不要列進「AI 犯過的錯」。       
+      272 +                                                              
+      273 +## 建議（未實作）（第二輪）                                   
+      274 +                                                              
+      275 +- 明細的 S 只顯示到 1 位小數，所以我們算出來的配股股數，理論上
+          +可能和實際入帳差 1 股。例如 6446 每千股實際約 109.278 股、明細
+          +顯示 109.3：持有 1,000 股時，兩種都是 109 股；持股很多時，偶爾
+          +可能差 1 股。這是官方資料精度的限制，不是解析錯誤，要不要在 RE
+          +ADME 說明另外決定。                                           
+      276 +- 第一輪列過的：上櫃也做比對、清單頁也顯示、「股利資料更新中」
+          +改用 `detailCandidates`、`DividendSourceRule` 估算的配股偏高（
+          +方向已更正）。                                                
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● PROPOSAL-dividend-detail-consistency.md
+  已經更新，第一輪和第二輪的內容都在這份檔案裡。
+
+  新增的「第二輪：查詢結果與回覆」：
+  - 結論。
+  - 2884 的落差，以及 12 筆的 C、S 原始字串和解析後的值。另外記了查詢時間、API
+    網址和暫存檔的位置。
+  - 12 筆比對表，以及誤差範圍的公式和理由。
+  - 用 6669、6446、7610 實際算「現金股利欄位對錯」抓不抓得到，以及「0.6
+    元以下不保證抓得到」這個限制。
+  - 偏差方向的更正（偏高）、修改後的 README 草稿，和 showDetail
+    維持原設計的原因。
+  - 「需要討論的部分」和第二輪的「建議（未實作）」。
+
+  第一輪裡過時的地方：
+  - 檔案開頭的狀態改成「第二輪待確認」。
+  - 誤差範圍那一節標了「（第二輪已更新）」，並指向新的公式。
+  - 第 5 節的 README 草稿已經拿掉「請回報給我們」。
+  - 「建議（未實作）」把「偏低」劃掉、改成「偏高」。
+  - 原本的「待確認」改成「第一輪的待確認（已回覆）」，記下你的回覆。
+
+  這份檔案還是沒有被 git 追蹤，我沒有 commit。其他檔案沒有動，分支還在 master。
+
+  還需要你回覆檔案最後「需要討論的部分」三件事：
+  1. 誤差範圍用 ε ＝ 0.01 ＋ 列表值 × 0.0001 ÷ (1 ＋ S/1000)，可以嗎？
+  2. 要不要把 10 個 JSON 放進測試資源，並更新
+     src/test/resources/dividends/README.md？
+  3. REVIEW 要不要補「0.6
+     元以下不保證抓得到」這個限制，以及「偏高寫成偏低」這個錯？
+
+✻ Cogitated for 1m 6s · done 下午6:15
+
+> 第二輪的結果都看過了，同意進行第二步（實作）。以下是決定：                    
+                                                                                
+  1. 誤差範圍：同意 ε ＝ 0.01 ＋ 列表值 × 0.0001 ÷ (1 ＋                        
+  S/1000)，判定一致的條件是 −ε ≤ 差距 < 0.01 ＋ ε。                             
+     程式註解請寫明推導：明細的 S 四捨五入到 1 位小數，最多差 0.05‰，再取 2     
+  倍當安全係數。                                                                
+  2. 測試資料：同意把 10 個 JSON 放進                                           
+  src/test/resources/dividends/，並在該資料夾的 README.md 加 10                 
+  列（取得時間、來源網址）。                                                    
+     比對規則的測試要包含這 12 筆真實資料，特別是 6446、7610（差距是負的）和    
+  2330（+0.00998，接近上限）。                                                  
+  3. REVIEW 草稿：                                                              
+     -                                                                          
+  「我做的決定」補上限制：誤差範圍由明細的顯示精度推算；高價、高配股時，每股約  
+  0.6                                                                           
+  元以下的現金股利錯誤不保證抓得到；配股單位、欄位對錯這類解析錯誤一定抓得到。  
+     - 「偏高寫成偏低」不列進「AI                                               
+  犯過的錯」：停在提案階段，沒有進到程式和文件。                                
+  4. README 再補一行草稿（放在除權息或配股的說明附近），說明：                  
+     - 上市明細的每千股配股只顯示到小數 1 位，官方實際的配股率可能有更多小數。  
+     - 所以持股較多時，計算出的配股股數可能和實際入帳差幾股，請以券商入帳為準。 
+       數字的寫法請照實際推算：最大誤差 0.05‰，大約每 2 萬股可能差 1            
+  股。「偶爾差 1 股」的說法太保守，請不要用。                                   
+  5. 「建議（未實作）」再加一點：沒有現金增資時，可以用列表的「權值+息值」（6   
+  位小數）反推更精確的配股率，取代明細的 1                                      
+  位小數。這會改變採用數字的規則，另外開 PR 討論，這次不做。                    
+  6. showDetail：同意維持原設計，另外用 DividendConsistencyService 查。         
+                                                                                
+  實作照第一輪提案的第二步進行：                                                
+  - 從 master 開分支 feat/dividend-detail-consistency。                         
+  - 文件草稿（README 兩處、API.md、REVIEW.md、src/test/resources/dividends/READ 
+  ME.md）在測試通過後一起提出，我同意後才寫入。                                 
+  - 專案根目錄的 PROPOSAL-dividend-detail-consistency.md 不要                   
+  commit，也不要加進任何 commit 的建議清單。                                    
+  - 完成後照 CLAUDE.md 第 1 節第 8 點回報，並附上建議的 commit                  
+  分法（比對規則＋測試／log 和網頁顯示＋測試／測試資料／文件）。                
+
+● 開始實作。先從 master 開分支，再把 10 個 JSON
+  放進測試資源（你已經同意放進去；資料夾的 README 之後另外提草稿）。
+
+● Bash(git status --short && git switch -c feat/dividend-detail-consistency
+      master && cp "C:/Users/Ping/AppData/Local/Temp/claude/s/270990731727/scrat
+      chpad/details/"*.…)
+  ⎿  ?? PROPOSAL-dividend-detail-consistency.md
+     ?? osv-query.json
+     ?? osv-result.json
+     … +36 lines (ctrl+o to expand)
+  ⎿  Created
+     src\test\resources\dividends\twse-twt49u-detail-1519-20240725.json +1
+  ⎿  Created
+     src\test\resources\dividends\twse-twt49u-detail-1808-20240926.json +1
+  ⎿  Created
+     src\test\resources\dividends\twse-twt49u-detail-2597-20240814.json +1
+  ⎿  Created
+     src\test\resources\dividends\twse-twt49u-detail-2614-20261006.json +1
+  ⎿  Created
+     src\test\resources\dividends\twse-twt49u-detail-3056-20230818.json +1
+  ⎿  … +5 files changed
+     src\test\resources\dividends\twse-twt49u-detail-3311-20250619.json
+     src\test\resources\dividends\twse-twt49u-detail-6191-20250718.json
+     src\test\resources\dividends\twse-twt49u-detail-6446-20260709.json
+     +2 more
+  ⎿  (a git step in this command can move the working tree, so these may be
+     its changes, not edits) (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 先看幾個會影響設計的細節：DividendEventWriter 的交易設定、有沒有地方直接 new
+  controller 或 DividendRow，以及 service 類別習慣用哪個註解。
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Now writing the comparison rule.
+
+● Write(src\main\java\io\hsiaopingkuo\stockholdings\calc\DividendDetailCheck.jav
+       a)
+  ⎿  Wrote 93 lines to src\main\java\io\hsiaopingkuo\stockholdings\calc\Div
+     idendDetailCheck.java
+       1 package io.hsiaopingkuo.stockholdings.calc;
+       2 
+       3 import java.math.BigDecimal;
+       4 import java.math.RoundingMode;
+       5 
+       6 /**
+       7  * 上市除權息「明細」和列表「減除股利參考價」的一致性比對（交卷
+         後修補）。
+       8  * 純計算：不連網、不碰資料庫。只用來標記「待確認」，不改採用的
+         數字：對不上時分不出是明細錯還是列表錯。
+     … +85 lines (ctrl+o to expand)
+
+● 比對規則寫好了，接著寫它的測試：12
+  筆真實資料、邊界、配股單位錯、現金欄位錯，以及無法比對的情況。
+
+● Write(src\test\java\io\hsiaopingkuo\stockholdings\calc\DividendDetailCheckTest
+       .java)
+  ⎿  Wrote 165 lines to src\test\java\io\hsiaopingkuo\stockholdings\calc\Di
+     videndDetailCheckTest.java
+      1 package io.hsiaopingkuo.stockholdings.calc;
+      2 
+      3 import static org.assertj.core.api.Assertions.assertThat;
+      4 
+      5 import java.math.BigDecimal;
+      6 
+      7 import org.junit.jupiter.api.Test;
+      8 import org.junit.jupiter.params.ParameterizedTest;
+      9 import org.junit.jupiter.params.provider.CsvSource;
+     … +156 lines (ctrl+o to expand)
+
+  Searched for 1 pattern (ctrl+o to expand)
+
+● 加上解析測試：10 個新 JSON 用專案真正的 client 解析，確認 C、S
+  和原始字串一致。這個測試會和 JSON 放在同一個 commit。
+
+  Read 1 file (ctrl+o to expand)
+
+● Bash(f=src/test/java/io/hsiaopingkuo/stockholdings/quote/TwseDividendDetailCli
+      entTest.java && head -c -2 "$f" > "$f.tmp" && cat >> "$f.tmp" <<'EOF'…)
+  ⎿                  server.verify();
+             }
+     }
+     … +8 lines (ctrl+o to expand)
+  ⎿  Updated src\test\java\io\hsiaopingkuo\stockholdings\quote\TwseDividend
+     DetailClientTest.java +37
+       8 
+       9  import java.math.BigDecimal;
+      10  import java.time.LocalDate;
+      11 +import java.time.format.DateTimeFormatter;                     
+      12 
+      13  import org.junit.jupiter.api.Test;
+      14 +import org.junit.jupiter.params.ParameterizedTest;             
+      15 +import org.junit.jupiter.params.provider.CsvSource;            
+      16  import org.springframework.core.io.ClassPathResource;
+      17  import org.springframework.http.HttpMethod;
+      18  import org.springframework.http.HttpStatus;
+     ...
+      160                  assertThat(client.fetchDetail("2884", JUL_22).
+           status()).isEqualTo(Status.FAILED);
+      161                  assertThat(client.fetchDetail("2884", JUL_22).
+           status()).isEqualTo(Status.FAILED);
+      162          }
+      163 +                                                              
+      164 +        /**                                                   
+      165 +         * 2026-12-06 實測的 10 筆明細（交卷後修補：明細和參考
+          +價比對用）。原始字串照官方：                                  
+      166 +         * 千分位要去掉（1,982.8 股）、小數要完整保留（109.3  
+          +股、3.010103 元／股），不可以被截成整數。                     
+      167 +         */                                                   
+      168 +        @ParameterizedTest(name = "{0} {1}")                  
+      169 +        @CsvSource({                                          
+      170 +                        "1519, 20240725, 6, 100",             
+      171 +                        "1808, 20240926, 3, 1200",            
+      172 +                        "3056, 20230818, 4.1, 410",           
+      173 +                        "2597, 20240814, 0, 400",             
+      174 +                        "6446, 20260709, 1.490152, 109.3",    
+      175 +                        "6669, 20260902, 0, 1982.8",          
+      176 +                        "7610, 20260713, 0.5, 200.1",         
+      177 +                        "2614, 20261006, 0.4, 80",            
+      178 +                        "6191, 20250718, 3.010103, 0",        
+      179 +                        "3311, 20250619, 0, 0"                
+      180 +        })                                                    
+      181 +        void 實測資料_2026年12月取得的10筆_現金和配股照原始字 
+          +串解析(String code, String date, String cash, String stock) { 
+      182 +                TwseDividendDetailClient client = clientFor(BA
+          +SE_URL);                                                      
+      183 +                server.expect(requestTo(BASE_URL + "/rwd/zh/ex
+          +Right/TWT49UDetail?STK_NO=" + code + "&T1=" + date            
+      184 +                                + "&response=json"))          
+      185 +                                .andRespond(withSuccess(new Cl
+          +assPathResource("dividends/twse-twt49u-detail-" + code + "-" +
+          + date + ".json"),                                             
+      186 +                                                MediaType.APPL
+          +ICATION_JSON));                                               
+      187 +                                                              
+      188 +                DividendDetailResult result = client.fetchDeta
+          +il(code, LocalDate.parse(date, DateTimeFormatter.BASIC_ISO_DAT
+          +E));                                                          
+     … +9 lines (ctrl+o to expand)
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 檔案結構正確。先跑比對規則和解析的測試。
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 都通過了（那行 WARN 是既有的「JSON 壞掉」測試本來就會印的）。接著做 entity 的
+  checkDetail() 和寫入時的 WARN log。
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\entity\DividendEvent.java)
+  ⎿  Added 14 lines
+      249          dividendReference, listedCashPerShare, listedStockPerT
+           housand, detailStockNo, detailDate);
+      250    }
+      251 
+      252 +  /**                                                         
+      253 +   * 明細和列表「減除股利參考價」比對（交卷後修補）。只用存著 
+          +的欄位，不打官方、不改任何值。                                
+      254 +   * 只有上市、查到明細（FOUND）的才比；明細查到了但採用的來源
+          +不是官方，代表這一筆是 ambiguous                              
+      255 +   * （同一份列表出現兩列，存成「無法取得」）或明細的數字不能 
+          +用，當成無法比對。                                            
+      256 +   */                                                         
+      257 +  public DividendDetailCheck.Comparison checkDetail() {       
+      258 +    if (market != Market.TWSE || detailStatus != DividendDetai
+          +lStatus.FOUND) {                                              
+      259 +      return DividendDetailCheck.Comparison.notComparable();  
+      260 +    }                                                         
+      261 +    boolean ambiguous = source != DividendSource.OFFICIAL;    
+      262 +    return DividendDetailCheck.compare(prevClose, dividendRefe
+          +rence, detailCashPerShare, detailStockPerThousand,            
+      263 +        ambiguous);                                           
+      264 +  }                                                           
+      265 +                                                              
+      266    /** 轉成重播用的 record。「無法取得」的也要給，重播才會列進
+           明細。 */
+      267    public DividendEventInput toInput() {
+      268      return new DividendEventInput(exDate, kind, cashPerShare,
+           stockPerThousand, source);
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\entity\DividendEvent.java)
+  ⎿  Added 1 line
+       5  import java.time.LocalDateTime;
+       6  import java.util.Objects;
+       7 
+       8 +import io.hsiaopingkuo.stockholdings.calc.DividendDetailCheck; 
+       9  import io.hsiaopingkuo.stockholdings.calc.DividendEventInput;
+      10  import io.hsiaopingkuo.stockholdings.calc.DividendKind;
+      11  import io.hsiaopingkuo.stockholdings.calc.DividendSource;
+
+  Read 1 file (ctrl+o to expand)
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendEventWriter
+        .java)
+  ⎿  Added 22 lines
+      124 
+      125    /**
+      126     * 存一次明細查詢的結果（FOUND／NOT_FOUND／FAILED；被擋不會
+           傳進來）。
+      127 +   * 查到明細時順便和列表的減除股利參考價比對一次，對不上只記 
+          +WARN、照常存：分不出是明細錯還是列表錯，不自動修正。          
+      128     *
+      129     * @return 存完之後的明細狀態；事件找不到時（不會發生，事件
+           不會被刪）是 null
+      130     */
+     ...
+      133      return eventRepository.findById(eventId)
+      134          .map(event -> {
+      135            event.applyDetailResult(result, now);
+      136 +          if (event.getDetailStatus() == DividendDetailStatus.
+          +FOUND) {                                                      
+      137 +            warnIfMismatch(event);                            
+      138 +          }                                                   
+      139            return event.getDetailStatus();
+      140          })
+      141          .orElse(null);
+      142    }
+      143 +                                                              
+      144 +  /** 只在寫入明細時記一次；打開頁面時的比對（DividendConsiste
+          +ncyService）不寫 log，才不會每次重新整理都記。 */             
+      145 +  private static void warnIfMismatch(DividendEvent event) {   
+      146 +    DividendDetailCheck.Comparison comparison = event.checkDet
+          +ail();                                                        
+      147 +    if (comparison.mismatch()) {                              
+      148 +      log.warn("除權息明細和減除股利參考價對不上（只標記待確認
+          +，不修正）：{} {}，明細 C={} S={}，反推參考價 {}，列表 {}，差 
+          +距 {}（容許 {} ～ {}）",                                      
+      149 +          event.getCode(), event.getExDate(), plain(event.getD
+          +etailCashPerShare()),                                         
+      150 +          plain(event.getDetailStockPerThousand()), plain(comp
+          +arison.derivedReference()),                                   
+      151 +          plain(comparison.listedReference()), plain(compariso
+          +n.difference()),                                              
+      152 +          plain(comparison.tolerance().negate()),             
+      153 +          plain(comparison.tolerance().add(new BigDecimal("0.0
+          +1"))));                                                       
+      154 +    }                                                         
+      155 +  }                                                           
+      156 +                                                              
+      157 +  /** 資料庫讀回來的是 8 位小數（1.20000000），log 去掉多餘的 
+          +0 比較好讀。 */                                               
+      158 +  private static String plain(BigDecimal value) {             
+      159 +    return value.stripTrailingZeros().toPlainString();        
+      160 +  }                                                           
+      161  }
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendEventWriter
+        .java)
+  ⎿  Added 1 line
+      1  package io.hsiaopingkuo.stockholdings.service;
+      2 
+      3 +import java.math.BigDecimal;                                    
+      4  import java.time.LocalDate;
+      5  import java.time.LocalDateTime;
+      6  import java.util.ArrayList;
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendEventWriter
+        .java)
+  ⎿  Added 1 line
+      15  import org.springframework.stereotype.Service;
+      16  import org.springframework.transaction.annotation.Transactional
+          ;
+      17 
+      18 +import io.hsiaopingkuo.stockholdings.calc.DividendDetailCheck; 
+      19  import io.hsiaopingkuo.stockholdings.entity.DividendDetailStatu
+          s;
+      20  import io.hsiaopingkuo.stockholdings.entity.DividendEvent;
+      21  import io.hsiaopingkuo.stockholdings.entity.DividendFetchRange;
+
+● log 裡的上下限不要在 writer 另外寫死 0.01，改由 Comparison 提供，規則只留在
+  calc 一個地方。
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\calc\DividendDetailCheck.ja
+        va)
+  ⎿  Added 10 lines
+      60      public boolean mismatch() {
+      61        return result == Result.MISMATCH;
+      62      }
+      63 +                                                               
+      64 +    /** 差距的下限 −ε（含）；無法比對時是 null。 */            
+      65 +    public BigDecimal lowerBound() {                           
+      66 +      return tolerance == null ? null : tolerance.negate();    
+      67 +    }                                                          
+      68 +                                                               
+      69 +    /** 差距的上限 0.01 ＋ ε（不含）；無法比對時是 null。 */   
+      70 +    public BigDecimal upperBound() {                           
+      71 +      return tolerance == null ? null : LIST_UNIT.add(tolerance
+         +);                                                             
+      72 +    }                                                          
+      73    }
+      74 
+      75    /**
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\calc\DividendDetailCheck.ja
+        va)
+  ⎿  Added 5 lines, removed 4 lines
+       95      BigDecimal difference = derived.subtract(listedDividendRef
+           erence);
+       96      BigDecimal tolerance = LIST_UNIT.add(
+       97          listedDividendReference.multiply(RELATIVE_MARGIN).divi
+           de(stockRatio, SCALE, RoundingMode.HALF_UP));
+       98 -    boolean consistent = difference.compareTo(tolerance.negate
+          -()) >= 0                                                      
+       99 -        && difference.compareTo(LIST_UNIT.add(tolerance)) < 0;
+      100 -    return new Comparison(consistent ? Result.CONSISTENT : Res
+          -ult.MISMATCH, derived, listedDividendReference,               
+      101 -        difference, tolerance);                               
+       98 +    Comparison bounds = new Comparison(Result.CONSISTENT, deri
+          +ved, listedDividendReference, difference, tolerance);         
+       99 +    boolean consistent = difference.compareTo(bounds.lowerBoun
+          +d()) >= 0                                                     
+      100 +        && difference.compareTo(bounds.upperBound()) < 0;     
+      101 +    return consistent ? bounds                                
+      102 +        : new Comparison(Result.MISMATCH, derived, listedDivid
+          +endReference, difference, tolerance);                         
+      103    }
+      104  }
+
+● 剛才的寫法（先建一個 CONSISTENT
+  再換掉）不好解釋，改成用兩個小方法算上下限，record 也共用這兩個方法。
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\calc\DividendDetailCheck.ja
+        va)
+  ⎿  Added 14 lines, removed 5 lines
+       95      BigDecimal difference = derived.subtract(listedDividendRef
+           erence);
+       96      BigDecimal tolerance = LIST_UNIT.add(
+       97          listedDividendReference.multiply(RELATIVE_MARGIN).divi
+           de(stockRatio, SCALE, RoundingMode.HALF_UP));
+       98 -    Comparison bounds = new Comparison(Result.CONSISTENT, deri
+          -ved, listedDividendReference, difference, tolerance);         
+       99 -    boolean consistent = difference.compareTo(bounds.lowerBoun
+          -d()) >= 0                                                     
+      100 -        && difference.compareTo(bounds.upperBound()) < 0;     
+      101 -    return consistent ? bounds                                
+      102 -        : new Comparison(Result.MISMATCH, derived, listedDivid
+          -endReference, difference, tolerance);                         
+       98 +    boolean consistent = difference.compareTo(lowerBound(toler
+          +ance)) >= 0                                                   
+       99 +        && difference.compareTo(upperBound(tolerance)) < 0;   
+      100 +    return new Comparison(consistent ? Result.CONSISTENT : Res
+          +ult.MISMATCH, derived, listedDividendReference,               
+      101 +        difference, tolerance);                               
+      102    }
+      103 +                                                              
+      104 +  /** 差距的下限 −ε（含）。 */                                
+      105 +  private static BigDecimal lowerBound(BigDecimal tolerance) {
+      106 +    return tolerance.negate();                                
+      107 +  }                                                           
+      108 +                                                              
+      109 +  /** 差距的上限 0.01 ＋ ε（不含）：數字完全相同時差距最大接近
+          + 0.01（無條件捨去），再加上 ε。 */                            
+      110 +  private static BigDecimal upperBound(BigDecimal tolerance) {
+      111 +    return LIST_UNIT.add(tolerance);                          
+      112 +  }                                                           
+      113  }
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\calc\DividendDetailCheck.ja
+        va)
+  ⎿  Added 2 lines, removed 2 lines
+      63 
+      64      /** 差距的下限 −ε（含）；無法比對時是 null。 */
+      65      public BigDecimal lowerBound() {
+      66 -      return tolerance == null ? null : tolerance.negate();    
+      66 +      return tolerance == null ? null : DividendDetailCheck.low
+         +erBound(tolerance);                                            
+      67      }
+      68 
+      69      /** 差距的上限 0.01 ＋ ε（不含）；無法比對時是 null。 */
+      70      public BigDecimal upperBound() {
+      71 -      return tolerance == null ? null : LIST_UNIT.add(tolerance
+         -);                                                             
+      71 +      return tolerance == null ? null : DividendDetailCheck.upp
+         +erBound(tolerance);                                            
+      72      }
+      73    }
+      74 
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendEventWriter
+        .java)
+  ⎿  Added 1 line, removed 2 lines
+      151            event.getCode(), event.getExDate(), plain(event.getD
+           etailCashPerShare()),
+      152            plain(event.getDetailStockPerThousand()), plain(comp
+           arison.derivedReference()),
+      153            plain(comparison.listedReference()), plain(compariso
+           n.difference()),
+      154 -          plain(comparison.tolerance().negate()),             
+      155 -          plain(comparison.tolerance().add(new BigDecimal("0.0
+          -1"))));                                                       
+      154 +          plain(comparison.lowerBound()), plain(comparison.upp
+          +erBound()));                                                  
+      155      }
+      156    }
+      157 
+
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\calc\DividendDetailCheckTes
+        t.java)
+  ⎿  Added 2 lines
+      69      assertThat(comparison.derivedReference()).isEqualByComparin
+          gTo("32.6732673267");
+      70      // ε = 0.01 + 32.67 × 0.0001 ÷ 1.01 = 0.0132346535
+      71      assertThat(comparison.tolerance()).isEqualByComparingTo("0.
+          0132346535");
+      72 +    assertThat(comparison.lowerBound()).isEqualByComparingTo("-
+         +0.0132346535");                                                
+      73 +    assertThat(comparison.upperBound()).isEqualByComparingTo("0
+         +.0232346535");                                                 
+      74    }
+      75 
+      76    @Test
+
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\calc\DividendDetailCheckTes
+        t.java)
+  ⎿  Added 2 lines
+      150      assertThat(comparison.result()).isEqualTo(Result.NOT_COMPA
+           RABLE);
+      151      assertThat(comparison.mismatch()).isFalse();
+      152      assertThat(comparison.difference()).isNull();
+      153 +    assertThat(comparison.lowerBound()).isNull();             
+      154 +    assertThat(comparison.upperBound()).isNull();             
+      155    }
+      156 
+      157    @Test
+
+● Now the consistency service, DividendRow, controller, and template.
+
+● Write(src\main\java\io\hsiaopingkuo\stockholdings\service\DividendConsistencyS
+       ervice.java)
+  ⎿  Wrote 39 lines to src\main\java\io\hsiaopingkuo\stockholdings\service\
+     DividendConsistencyService.java
+      1 package io.hsiaopingkuo.stockholdings.service;
+      2 
+      3 import java.time.LocalDate;
+      4 import java.util.List;
+      5 import java.util.Set;
+      6 import java.util.stream.Collectors;
+      7 
+      8 import org.springframework.stereotype.Service;
+      9 import org.springframework.transaction.annotation.Transactional;
+     … +30 lines (ctrl+o to expand)
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\dto\DividendRow.java)
+  ⎿  Added 8 lines, removed 1 line
+       4 
+       5  /**
+       6   * 網頁明細頁的一次除權息（第 6 題）。現金股利用和 /api/v2 相同
+          的整數元。
+       7 + *                                                             
+       8 + * @param detailMismatch 上市明細和列表的減除股利參考價對不上（
+         +交卷後修補）；只影響顯示，不影響數字                           
+       9   */
+       8 -public record DividendRow(DividendDetail detail) {             
+      10 +public record DividendRow(DividendDetail detail, boolean detail
+         +Mismatch) {                                                    
+      11 
+      12 +  /** 「官方（待確認）」：只有採用官方數字的那筆才標，數字照常 
+         +計入。 */                                                      
+      13 +  public boolean unconfirmed() {                               
+      14 +    return detailMismatch && detail.source() == DividendSource.
+         +OFFICIAL;                                                      
+      15 +  }                                                            
+      16 +                                                               
+      17    // 二代健保：單次給付 2 萬元以上，入帳時先扣 2.11% 補充保費
+      18    static final long SUPPLEMENTARY_PREMIUM_THRESHOLD = 20_000L;
+      19 
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\dto\DividendRow.java)
+  ⎿  Added 1 line, removed 1 line
+      37 
+      38    public String sourceLabel() {
+      39      return switch (detail.source()) {
+      40 -      case OFFICIAL -> "官方";                                 
+      40 +      case OFFICIAL -> unconfirmed() ? "官方（待確認）" : "官方
+         +";                                                             
+      41        case ESTIMATED -> "估算";
+      42        case UNAVAILABLE -> "無法取得";
+      43      };
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\dto\DividendRow.java)
+  ⎿  Added 1 line
+      1  package io.hsiaopingkuo.stockholdings.dto;
+      2 
+      3  import io.hsiaopingkuo.stockholdings.calc.DividendDetail;
+      4 +import io.hsiaopingkuo.stockholdings.calc.DividendSource;       
+      5 
+      6  /**
+      7   * 網頁明細頁的一次除權息（第 6 題）。現金股利用和 /api/v2 相同
+         的整數元。
+
+  Read 1 file, ran 1 shell command (ctrl+o to expand)
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\controller\HoldingWebContro
+        ller.java)
+  ⎿  Added 3 lines, removed 1 line
+      81    private final HoldingV2QueryService queryService;
+      82    private final TradeService tradeService;
+      83    private final IdempotencyService idempotencyService;
+      84 +  private final DividendConsistencyService consistencyService; 
+      85    private final Clock clock;
+      86 
+      87    public HoldingWebController(HoldingV2QueryService queryServic
+          e, TradeService tradeService,
+      87 -      IdempotencyService idempotencyService, Clock clock) {    
+      88 +      IdempotencyService idempotencyService, DividendConsistenc
+         +yService consistencyService, Clock clock) {                    
+      89      this.queryService = queryService;
+      90      this.tradeService = tradeService;
+      91      this.idempotencyService = idempotencyService;
+      92 +    this.consistencyService = consistencyService;              
+      93      this.clock = clock;
+      94    }
+      95 
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\controller\HoldingWebContro
+        ller.java)
+  ⎿  Added 1 line, removed 2 lines
+      282    private String showDetail(HoldingV2View view, List<Long> mar
+           ks, Model model) {
+      283      model.addAttribute("h", HoldingPageRow.of(view));
+      284      model.addAttribute("trades", view.trades());
+      285 -    model.addAttribute("dividends",                           
+      286 -        view.dataError() ? List.of() : view.replay().dividends
+          -().stream().map(DividendRow::new).toList());                  
+      285 +    model.addAttribute("dividends", view.dataError() ? List.of
+          +() : dividendRows(view));                                     
+      286      model.addAttribute("marks", marks == null ? List.of() : ma
+           rks);
+      287      // 刪除表單共用一個一次性編號：每次畫面重新產生都換新的；
+           刪不同筆時內容不同，不會互相影響
+      288      model.addAttribute("deleteRequestId", newRequestId());
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\controller\HoldingWebContro
+        ller.java)
+  ⎿  Added 11 lines
+      291    }
+      292 
+      293    /**
+      294 +   * 明細頁的除權息表：明細和參考價對不上的那幾筆標「官方（待 
+          +確認）」。                                                    
+      295 +   * 同一個代號、同一個除權息日只有一筆事件，所以用除權息日對 
+          +應；只改顯示，股利和配股的數字照常。                          
+      296 +   */                                                         
+      297 +  private List<DividendRow> dividendRows(HoldingV2View view) {
+      298 +    Set<LocalDate> unconfirmed = consistencyService.unconfirme
+          +dExDates(view.row().code());                                  
+      299 +    return view.replay().dividends().stream()                 
+      300 +        .map(detail -> new DividendRow(detail, unconfirmed.con
+          +tains(detail.exDate())))                                      
+      301 +        .toList();                                            
+      302 +  }                                                           
+      303 +                                                              
+      304 +  /**                                                         
+      305     * 日期欄位可以選的範圍（和 TradeRules 相同）：2021-01-01 到
+           今天。
+      306     * 只是讓選擇器不能選到範圍外的日期，送出後伺服器仍會檢查（
+           週末選擇器擋不了，也是由伺服器擋）。
+      307     * 「今天」用注入的台北時區 Clock 算，不看使用者電腦的時區，
+           人在國外也不會差一天。
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\controller\HoldingWebContro
+        ller.java)
+  ⎿  Added 1 line
+       8  import java.util.List;
+       9  import java.util.Locale;
+      10  import java.util.Objects;
+      11 +import java.util.Set;                                          
+      12  import java.util.UUID;
+      13 
+      14  import org.springframework.beans.propertyeditors.StringTrimmerE
+          ditor;
+
+● Update(src\main\java\io\hsiaopingkuo\stockholdings\controller\HoldingWebContro
+        ller.java)
+  ⎿  Added 1 line
+      47  import io.hsiaopingkuo.stockholdings.exception.TradeOversellExc
+          eption;
+      48  import io.hsiaopingkuo.stockholdings.exception.TradeValidationE
+          xception;
+      49  import io.hsiaopingkuo.stockholdings.exception.VersionConflictE
+          xception;
+      50 +import io.hsiaopingkuo.stockholdings.service.DividendConsistenc
+         +yService;                                                      
+      51  import io.hsiaopingkuo.stockholdings.service.HoldingService;
+      52  import io.hsiaopingkuo.stockholdings.service.HoldingV2QueryServ
+          ice;
+      53  import io.hsiaopingkuo.stockholdings.service.IdempotencyService
+          ;
+● Update(src\main\resources\templates\holding-detail.html)
+  ⎿  Added 7 lines, removed 1 line
+      190            </th:block>
+      191          </td>
+      192          <td class="num" th:text="${d.detail.stockDividendShare
+           s} != null ? |${#numbers.formatInteger(d.detail.stockDividendS
+           hares, 1, 'COMMA')} 股| : '—'">0 股</td>
+      193 -        <td th:text="${d.sourceLabel()}">官方</td>            
+      193 +        <td>                                                  
+      194 +          <th:block th:text="${d.sourceLabel()}">官方</th:bloc
+          +k>                                                            
+      195 +          <!-- 明細和列表的減除股利參考價對不上：數字照常計入 
+          +，只提醒以實際入帳為準 -->                                    
+      196 +          <th:block th:if="${d.unconfirmed()}">               
+      197 +            <br><small class="note unconfirmed">明細和參考價對
+          +不上，請以券商入帳為準</small>                                
+      198 +          </th:block>                                         
+      199 +        </td>                                                 
+      200        </tr>
+      201      </tbody>
+      202    </table>
+
+  Searched for 1 pattern (ctrl+o to expand)
+
+● 樣式沿用現有的 small.note，unconfirmed 這個 class
+  只是讓測試找得到。接著看網頁和 API 測試怎麼準備持股與除權息資料。
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+● 模板改成 th:block 加換行後，來源文字前後會多出空白，導致既有測試的 ">官方<"
+  比對失敗。我改用 <span> 包住來源文字，讓輸出格式維持不變。 · summary
+
+● Update(src\main\resources\templates\holding-detail.html)
+  ⎿  Added 1 line, removed 1 line
+      191          </td>
+      192          <td class="num" th:text="${d.detail.stockDividendShare
+           s} != null ? |${#numbers.formatInteger(d.detail.stockDividendS
+           hares, 1, 'COMMA')} 股| : '—'">0 股</td>
+      193          <td>
+      194 -          <th:block th:text="${d.sourceLabel()}">官方</th:bloc
+          -k>                                                            
+      194 +          <span th:text="${d.sourceLabel()}">官方</span>      
+      195            <!-- 明細和列表的減除股利參考價對不上：數字照常計入
+           ，只提醒以實際入帳為準 -->
+      196            <th:block th:if="${d.unconfirmed()}">
+      197              <br><small class="note unconfirmed">明細和參考價對
+           不上，請以券商入帳為準</small>
+
+● 接著看 ApiV2ReadTest 怎麼準備除權息資料，以及 holding 明細 API 的測試寫法。
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● API 測試的 provider 也會是假的，我會在資料庫放一筆對不上的真實事件，讓假
+  provider 回傳同一筆，網頁就會標示待確認，先寫 writer 的 log 測試。 · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Write(src\test\java\io\hsiaopingkuo\stockholdings\service\DividendEventWriterT
+       est.java)
+  ⎿  Wrote 124 lines to src\test\java\io\hsiaopingkuo\stockholdings\service
+     \DividendEventWriterTest.java
+       1 package io.hsiaopingkuo.stockholdings.service;
+       2 
+       3 import static io.hsiaopingkuo.stockholdings.service.DividendTest
+         Support.esunDetail;
+       4 import static io.hsiaopingkuo.stockholdings.service.DividendTest
+         Support.twseRows2025;
+       5 import static org.assertj.core.api.Assertions.assertThat;
+       6 
+       7 import java.math.BigDecimal;
+       8 import java.time.LocalDate;
+     … +116 lines (ctrl+o to expand)
+
+● Now the consistency service test.
+
+● Write(src\test\java\io\hsiaopingkuo\stockholdings\service\DividendConsistencyS
+       erviceTest.java)
+  ⎿  Wrote 105 lines to src\test\java\io\hsiaopingkuo\stockholdings\service
+     \DividendConsistencyServiceTest.java
+       1 package io.hsiaopingkuo.stockholdings.service;
+       2 
+       3 import static io.hsiaopingkuo.stockholdings.service.DividendTest
+         Support.esunDetail;
+       4 import static io.hsiaopingkuo.stockholdings.service.DividendTest
+         Support.rowOf;
+       5 import static io.hsiaopingkuo.stockholdings.service.DividendTest
+         Support.tpexRows2025;
+       6 import static io.hsiaopingkuo.stockholdings.service.DividendTest
+         Support.twseRows2025;
+     … +99 lines (ctrl+o to expand)
+
+● Now the web page test.
+
+  Read 1 file, ran 2 shell commands (ctrl+o to expand)
+
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\controller\HoldingWebContro
+        llerTest.java)
+  ⎿  Added 3 lines
+       97    @Autowired
+       98    private IdempotencyRecordRepository idempotencyRecordReposit
+           ory;
+       99 
+      100 +  @Autowired                                                  
+      101 +  private DividendEventRepository dividendEventRepository;    
+      102 +                                                              
+      103    @MockitoBean
+      104    private DividendEventProvider dividendEventProvider;
+      105 
+
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\controller\HoldingWebContro
+        llerTest.java)
+  ⎿  Added 15 lines
+      123      holdingRepository.deleteAll();
+      124      quoteRepository.deleteAll();
+      125      idempotencyRecordRepository.deleteAll();
+      126 +    dividendEventRepository.deleteAll();                      
+      127    }
+      128 
+      129 +  /**                                                         
+      130 +   * 存一筆上市權息事件和查到的明細。列表值照實測 2884 2025-07
+          +-22（前收 34.20、減除股利參考價 32.67），                     
+      131 +   * 明細給現金 1.2、每千股 10 股時一致；故意給錯的現金股利時 
+          +對不上。                                                      
+      132 +   */                                                         
+      133 +  private DividendEvent twseEventWithDetail(String code, Local
+          +Date exDate, String cash, String stockPerThousand) {          
+      134 +    DividendListRow row = new DividendListRow(Market.TWSE, exD
+          +ate, code, null, DividendKind.CASH_AND_STOCK,                 
+      135 +        new BigDecimal("34.20"), new BigDecimal("32.67"), new 
+          +BigDecimal("1.527222"), new BigDecimal("32.67"),              
+      136 +        null, null, code, exDate);                            
+      137 +    DividendEvent event = new DividendEvent(row, false, NOW); 
+      138 +    event.applyDetailResult(DividendDetailResult.found(       
+      139 +        new TwseDividendDetail(code, new BigDecimal(cash), new
+          + BigDecimal(stockPerThousand))), NOW);                        
+      140 +    return dividendEventRepository.saveAndFlush(event);       
+      141 +  }                                                           
+      142 +                                                              
+      143    private Holding holding(String code, String name) {
+      144      return holdingRepository.saveAndFlush(new Holding(code, na
+           me, Market.TWSE, NOW));
+      145    }
+
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\controller\HoldingWebContro
+        llerTest.java)
+  ⎿  Added 24 lines
+      302    // ===== 明細 =====
+      303 
+      304    @Test
+      305 +  void 明細_明細和參考價對不上的那一筆顯示官方待確認_一致的只 
+          +顯示官方_清單頁不顯示() throws Exception {                    
+      306 +    Holding esun = holding("2884", "玉山金");                 
+      307 +    trade(esun, TradeSide.BUY, NOV_02, 2000, "30.00");        
+      308 +    DividendEvent consistent = twseEventWithDetail("2884", NOV
+          +_10, "1.2", "10");                                            
+      309 +    // 現金股利讀錯成 0.5 元：反推 33.366，比列表 32.67 多 0.6
+          +96                                                            
+      310 +    DividendEvent mismatch = twseEventWithDetail("2884", NOV_1
+          +6, "0.5", "10");                                              
+      311 +    // 重播的事件和資料庫裡存的是同一份                       
+      312 +    given(dividendEventProvider.eventsByCode(any()))          
+      313 +        .willReturn(Map.of("2884", List.of(consistent.toInput(
+          +), mismatch.toInput())));                                     
+      314 +                                                              
+      315 +    String body = html(get("/holdings/{id}", esun.getId()));  
+      316 +                                                              
+      317 +    assertThat(StringUtils.countOccurrencesOf(body, ">官方<"))
+          +.isEqualTo(1);                                                
+      318 +    assertThat(StringUtils.countOccurrencesOf(body, ">官方（待
+          +確認）<")).isEqualTo(1);                                      
+      319 +    assertThat(StringUtils.countOccurrencesOf(body, "明細和參 
+          +考價對不上，請以券商入帳為準")).isEqualTo(1);                 
+      320 +    // 說明緊接在待確認那一筆的來源後面；這一筆的數字照常計入 
+          +：2,000 × 0.5 = 1,000                                         
+      321 +    int unconfirmed = body.indexOf(">官方（待確認）<");       
+      322 +    assertThat(body.indexOf("明細和參考價對不上")).isGreaterTh
+          +an(unconfirmed);                                              
+      323 +    assertThat(body.substring(body.indexOf("2026-11-16"), unco
+          +nfirmed)).contains(">1,000<");                                
+      324 +                                                              
+      325 +    assertThat(html(get("/holdings"))).doesNotContain("待確認"
+          +, "明細和參考價對不上");                                      
+      326 +  }                                                           
+      327 +                                                              
+      328 +  @Test                                                       
+      329    void 明細_推估標示_除權息來源_單次2萬元以上提示補充保費() th
+           rows Exception {
+      330      Holding tsmc = holding("2330", "台積電");
+      331      // 1.0 轉入的買進：日期是推估
+
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\controller\HoldingWebContro
+        llerTest.java)
+  ⎿  Added 1 line
+      39  import io.hsiaopingkuo.stockholdings.calc.DividendKind;
+      40  import io.hsiaopingkuo.stockholdings.calc.DividendSource;
+      41  import io.hsiaopingkuo.stockholdings.calc.TradeSide;
+      42 +import io.hsiaopingkuo.stockholdings.entity.DividendEvent;     
+      43  import io.hsiaopingkuo.stockholdings.entity.Holding;
+      44  import io.hsiaopingkuo.stockholdings.entity.Market;
+      45  import io.hsiaopingkuo.stockholdings.entity.Quote;
+
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\controller\HoldingWebContro
+        llerTest.java)
+  ⎿  Added 2 lines
+      45  import io.hsiaopingkuo.stockholdings.entity.Quote;
+      46  import io.hsiaopingkuo.stockholdings.entity.Trade;
+      47  import io.hsiaopingkuo.stockholdings.quote.DailyQuote;
+      48 +import io.hsiaopingkuo.stockholdings.quote.DividendDetailResult
+         +;                                                              
+      49 +import io.hsiaopingkuo.stockholdings.quote.DividendListRow;    
+      50  import io.hsiaopingkuo.stockholdings.quote.MarketResolver;
+      51  import io.hsiaopingkuo.stockholdings.quote.TpexOtcClient;
+      52  import io.hsiaopingkuo.stockholdings.quote.TpexTradingStockClie
+          nt;
+
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\controller\HoldingWebContro
+        llerTest.java)
+  ⎿  Added 2 lines
+      51  import io.hsiaopingkuo.stockholdings.quote.TpexOtcClient;
+      52  import io.hsiaopingkuo.stockholdings.quote.TpexTradingStockClie
+          nt;
+      53  import io.hsiaopingkuo.stockholdings.quote.TwseMiIndexClient;
+      54 +import io.hsiaopingkuo.stockholdings.quote.TwseDividendDetail; 
+      55  import io.hsiaopingkuo.stockholdings.quote.TwseStockDayClient;
+      56 +import io.hsiaopingkuo.stockholdings.repository.DividendEventRe
+         +pository;                                                      
+      57  import io.hsiaopingkuo.stockholdings.repository.HoldingReposito
+          ry;
+      58  import io.hsiaopingkuo.stockholdings.repository.IdempotencyReco
+          rdRepository;
+      59  import io.hsiaopingkuo.stockholdings.repository.QuoteRepository
+          ;
+
+● 現金股利那一格前後有換行，>1,000< 可能比對不到，改成只比對數字。
+
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\controller\HoldingWebContro
+        llerTest.java)
+  ⎿  Added 1 line, removed 1 line
+      325      // 說明緊接在待確認那一筆的來源後面；這一筆的數字照常計入
+           ：2,000 × 0.5 = 1,000
+      326      int unconfirmed = body.indexOf(">官方（待確認）<");
+      327      assertThat(body.indexOf("明細和參考價對不上")).isGreaterTh
+           an(unconfirmed);
+      328 -    assertThat(body.substring(body.indexOf("2026-11-16"), unco
+          -nfirmed)).contains(">1,000<");                                
+      328 +    assertThat(body.substring(body.indexOf("2026-11-16"), unco
+          +nfirmed)).contains("1,000", "20 股");                         
+      329 
+      330      assertThat(html(get("/holdings"))).doesNotContain("待確認"
+           , "明細和參考價對不上");
+      331    }
+
+● Now the /api/v2 test.
+
+  Read 1 file, ran 3 shell commands (ctrl+o to expand)
+
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\api\ApiV2ReadTest.java)
+  ⎿  Added 3 lines
+      85    @Autowired
+      86    private QuoteRepository quoteRepository;
+      87 
+      88 +  @Autowired                                                   
+      89 +  private DividendEventRepository dividendEventRepository;     
+      90 +                                                               
+      91    @MockitoBean
+      92    private DividendEventProvider dividendEventProvider;
+      93 
+
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\api\ApiV2ReadTest.java)
+  ⎿  Added 1 line
+      110    void cleanUp() {
+      111      holdingRepository.deleteAll();
+      112      quoteRepository.deleteAll();
+      113 +    dividendEventRepository.deleteAll();                      
+      114    }
+      115 
+      116    private Holding holding(String code, String name) {
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\api\ApiV2ReadTest.java)
+  ⎿  Added 30 lines
+      228          .andExpect(jsonPath("$.error.code").value("NOT_FOUND")
+           );
+      229    }
+      230 
+      231 +  /**                                                         
+      232 +   * 交卷後修補：網頁會把明細和參考價對不上的事件標成「官方（ 
+          +待確認）」，API 刻意不提供這個標記。                          
+      233 +   * 資料庫裡存一筆真的對不上的事件（列表照實測 2884：前收 34.
+          +20、減除股利參考價 32.67；明細的現金股利故意錯成 0.5 元），   
+      234 +   * dividends 的 JSON 要和沒有這個功能時完全一樣：沒有多的欄 
+          +位，數字和 source 照明細。                                    
+      235 +   */                                                         
+      236    @Test
+      237 +  void 單筆_明細和參考價對不上_dividends的JSON和改之前完全一樣
+          +() throws Exception {                                         
+      238 +    Holding esun = holding("2884", "玉山金");                 
+      239 +    trade(esun, TradeSide.BUY, NOV_02, 2000, "30.00");        
+      240 +    DividendListRow row = new DividendListRow(Market.TWSE, NOV
+          +_10, "2884", null, DividendKind.CASH_AND_STOCK,               
+      241 +        new BigDecimal("34.20"), new BigDecimal("32.67"), new 
+          +BigDecimal("1.527222"), new BigDecimal("32.67"),              
+      242 +        null, null, "2884", NOV_10);                          
+      243 +    DividendEvent event = new DividendEvent(row, false, NOW); 
+      244 +    event.applyDetailResult(DividendDetailResult.found(       
+      245 +        new TwseDividendDetail("2884", new BigDecimal("0.5"), 
+          +BigDecimal.TEN)), NOW);                                       
+      246 +    event = dividendEventRepository.saveAndFlush(event);      
+      247 +    assertThat(event.checkDetail().mismatch()).isTrue();      
+      248 +    given(dividendEventProvider.eventsByCode(any())).willRetur
+          +n(Map.of("2884", List.of(event.toInput())));                  
+      249 +                                                              
+      250 +    String body = mockMvc.perform(get("/api/v2/holdings/{id}",
+          + esun.getId()))                                               
+      251 +        .andExpect(status().isOk())                           
+      252 +        .andReturn().getResponse().getContentAsString(Standard
+          +Charsets.UTF_8);                                              
+      253 +                                                              
+      254 +    // 2,000 股 × 0.5 元 = 1,000 元；2,000 股 × 每千股 10 股 =
+          + 20 股                                                        
+      255 +    assertThat(JsonMapper.builder().build().readTree(body).get
+          +("dividends").toString()).isEqualTo("""                       
+      256 +        [{"ex_date":"2026-11-10","kind":"CASH_AND_STOCK","elig
+          +ible_shares":2000,"cash":1000,\                               
+      257 +        "stock_shares":20,"source":"OFFICIAL"}]""");          
+      258 +    assertThat(body).doesNotContain("待確認", "unconfirmed", "
+          +mismatch");                                                   
+      259 +  }                                                           
+      260 +                                                              
+      261 +  @Test                                                       
+      262    void 總計_市值未實現只加有收盤價的_已實現和股利含已賣光的()
+           throws Exception {
+      263      prepareThreeHoldings();
+      264 
+
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\api\ApiV2ReadTest.java)
+  ⎿  Added 3 lines
+      34  import io.hsiaopingkuo.stockholdings.calc.DividendKind;
+      35  import io.hsiaopingkuo.stockholdings.calc.DividendSource;
+      36  import io.hsiaopingkuo.stockholdings.calc.TradeSide;
+      37 +import io.hsiaopingkuo.stockholdings.entity.DividendEvent;     
+      38  import io.hsiaopingkuo.stockholdings.entity.Holding;
+      39  import io.hsiaopingkuo.stockholdings.entity.Market;
+      40  import io.hsiaopingkuo.stockholdings.entity.Quote;
+      41  import io.hsiaopingkuo.stockholdings.entity.Trade;
+      42  import io.hsiaopingkuo.stockholdings.quote.DailyQuote;
+      43 +import io.hsiaopingkuo.stockholdings.quote.DividendDetailResult
+         +;                                                              
+      44 +import io.hsiaopingkuo.stockholdings.quote.DividendListRow;    
+      45  import io.hsiaopingkuo.stockholdings.quote.MarketResolver;
+      46  import io.hsiaopingkuo.stockholdings.quote.TpexOtcClient;
+      47  import io.hsiaopingkuo.stockholdings.quote.TpexTradingStockClie
+          nt;
+
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\api\ApiV2ReadTest.java)
+  ⎿  Added 2 lines
+      46  import io.hsiaopingkuo.stockholdings.quote.TpexOtcClient;
+      47  import io.hsiaopingkuo.stockholdings.quote.TpexTradingStockClie
+          nt;
+      48  import io.hsiaopingkuo.stockholdings.quote.TwseMiIndexClient;
+      49 +import io.hsiaopingkuo.stockholdings.quote.TwseDividendDetail; 
+      50  import io.hsiaopingkuo.stockholdings.quote.TwseStockDayClient;
+      51 +import io.hsiaopingkuo.stockholdings.repository.DividendEventRe
+         +pository;                                                      
+      52  import io.hsiaopingkuo.stockholdings.repository.HoldingReposito
+          ry;
+      53  import io.hsiaopingkuo.stockholdings.repository.QuoteRepository
+          ;
+      54  import io.hsiaopingkuo.stockholdings.repository.TradeRepository
+          ;
+
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\api\ApiV2ReadTest.java)
+  ⎿  Added 1 line
+      53  import io.hsiaopingkuo.stockholdings.repository.QuoteRepository
+          ;
+      54  import io.hsiaopingkuo.stockholdings.repository.TradeRepository
+          ;
+      55  import io.hsiaopingkuo.stockholdings.service.DividendEventProvi
+          der;
+      56 +import tools.jackson.databind.json.JsonMapper;                 
+      57 
+      58  /**
+      59   * 第 6 題 /api/v2 的讀取：清單（含已賣光、沒有收盤價）、單筆明
+          細、總計、資料異常。
+
+● 跑這次相關的所有測試類別：比對規則、解析、writer、consistency
+  service、網頁、API v2，再加上既有的 sync 和重播測試。
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 大部分報告是之前全部測試留下的舊檔，這次只看指定的類別。只有我新增的網頁測試失
+  敗（第 328 行），先看失敗訊息。
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 是測試的數字算錯了，程式沒問題。11/10 那次已經配了 20 股，所以 11/16
+  的可參與股數是 2,020，現金是 2,020 × 0.5 ＝ 1,010。修正測試的預期值。
+
+● Update(src\test\java\io\hsiaopingkuo\stockholdings\controller\HoldingWebContro
+        llerTest.java)
+  ⎿  Added 3 lines, removed 2 lines
+      322      assertThat(StringUtils.countOccurrencesOf(body, ">官方<"))
+           .isEqualTo(1);
+      323      assertThat(StringUtils.countOccurrencesOf(body, ">官方（待
+           確認）<")).isEqualTo(1);
+      324      assertThat(StringUtils.countOccurrencesOf(body, "明細和參
+           考價對不上，請以券商入帳為準")).isEqualTo(1);
+      325 -    // 說明緊接在待確認那一筆的來源後面；這一筆的數字照常計入 
+          -：2,000 × 0.5 = 1,000                                         
+      325 +    // 說明緊接在待確認那一筆的來源後面。這一筆的數字照常計入 
+          +：11/10 已配 20 股，可參與 2,020 股，                         
+      326 +    // 現金 2,020 × 0.5 = 1,010 元、配股 2,020 × 10 ÷ 1000 = 2
+          +0.2 → 20 股                                                   
+      327      int unconfirmed = body.indexOf(">官方（待確認）<");
+      328      assertThat(body.indexOf("明細和參考價對不上")).isGreaterTh
+           an(unconfirmed);
+      328 -    assertThat(body.substring(body.indexOf("2026-11-16"), unco
+          -nfirmed)).contains("1,000", "20 股");                         
+      329 +    assertThat(body.substring(body.indexOf("2026-11-16"), unco
+          +nfirmed)).contains("2,020", "1,010", "20 股");                
+      330 
+      331      assertThat(html(get("/holdings"))).doesNotContain("待確認"
+           , "明細和參考價對不上");
+      332    }
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 相關的 10 個測試類別都通過了。接下來我會在資料庫副本上找出有上市、待查明細的持
+  股事件，用來示範如何製造不吻合的資料，不動 data/。 · summary
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+● 本機資料庫的持股沒有上市權息事件，但 2330（持股 id
+  10）有幾筆上市的息。我接下來會在資料庫副本上把其中一筆改成「查到明細、但現金股
+  利對不上」來驗證畫面，最後再整理 git 狀態。 · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 實作完成，相關的 10 個測試類別全部通過。目前在
+  feat/dividend-detail-consistency 分支上，沒有 
+  commit。文件草稿在下面，等你同意才寫入。
+
+  1. 改了哪些檔案
+
+   M src/main/java/.../controller/HoldingWebController.java
+   M src/main/java/.../dto/DividendRow.java
+   M src/main/java/.../entity/DividendEvent.java
+   M src/main/java/.../service/DividendEventWriter.java
+   M src/main/resources/templates/holding-detail.html
+   M src/test/java/.../api/ApiV2ReadTest.java
+   M src/test/java/.../controller/HoldingWebControllerTest.java
+   M src/test/java/.../quote/TwseDividendDetailClientTest.java
+  ?? src/main/java/.../calc/DividendDetailCheck.java
+  ?? src/main/java/.../service/DividendConsistencyService.java
+  ?? src/test/java/.../calc/DividendDetailCheckTest.java
+  ?? src/test/java/.../service/DividendConsistencyServiceTest.java
+  ?? src/test/java/.../service/DividendEventWriterTest.java
+  ?? src/test/resources/dividends/twse-twt49u-detail-*.json（10 個）
+  ?? PROPOSAL-dividend-detail-consistency.md   ← 不 commit
+  ?? osv-query.json / osv-result.json          ← 沒動
+  git diff --stat（含新檔）：23 files changed, 757 insertions(+), 6 deletions(-)
+
+  ┌────────────────────────────────────┬────────────────────────────────────┐
+  │                檔案                │                內容                │
+  ├────────────────────────────────────┼────────────────────────────────────┤
+  │                                    │ 比對規則。ε                        │
+  │ calc/DividendDetailCheck           │ 的推導寫在類別註解裡：S 四捨五入到 │
+  │                                    │  1 位、最多差 0.05‰、取 2 倍       │
+  ├────────────────────────────────────┼────────────────────────────────────┤
+  │                                    │ 只有上市、FOUND、而且 source 是    │
+  │ entity/DividendEvent.checkDetail() │ OFFICIAL 才比對，ambiguous         │
+  │                                    │ 當成無法比對。只讀現有欄位         │
+  ├────────────────────────────────────┼────────────────────────────────────┤
+  │                                    │ 存 FOUND                           │
+  │ service/DividendEventWriter        │ 明細時比對一次，對不上就記一筆     │
+  │                                    │ WARN，照常存檔                     │
+  ├────────────────────────────────────┼────────────────────────────────────┤
+  │ service/DividendConsistencyService │ 明細頁用，挑出待確認的除權息日。只 │
+  │                                    │ 讀資料庫、不寫 log                 │
+  ├────────────────────────────────────┼────────────────────────────────────┤
+  │ dto/DividendRow、HoldingWebControl │ 「官方（待確認）」加一行小字。來源 │
+  │ ler、holding-detail.html           │ 文字改用 <span> 包住，原本的       │
+  │                                    │ >官方< 輸出格式不變                │
+  └────────────────────────────────────┴────────────────────────────────────┘
+
+  沒有動到：DividendSourceRule、重播計算、DividendEventInput／DividendDetail、/a
+  pi/v1、/api/v2 的 DTO 和 controller、清單頁，也沒有新增 Flyway。
+
+  依第 1 節第 7 點說明：我新增的網頁測試第一次跑失敗，是我把預期值算錯了。11/10
+  已經配了 20 股，所以 11/16 的可參與股數是 2,020，不是
+  2,000。程式本身沒錯，測試已經改正。
+
+  2. 怎麼驗證
+
+  A. 測試：./mvnw test
+
+  B. 實際畫面：本機資料庫沒有 FOUND
+  的明細，所以要在副本上製造一筆對不上的資料。data/ 不會被動到。
+
+  1. 先關掉正在跑的伺服器，再複製資料庫：
+  New-Item -ItemType Directory -Force C:\temp\sh-demo
+  Copy-Item data\stockholdings.mv.db C:\temp\sh-demo\
+  2. 在副本上把 2330 在 2025-03-18 的那一筆改成「查到明細，但現金股利是 5.5
+     元」（實際是 4.50002）。只改明細欄位，採用的數字不動：
+  java -cp
+  "$env:USERPROFILE\.m2\repository\com\h2database\h2\2.5.252\h2-2.5.252.jar"
+  org.h2.tools.Shell -url "jdbc:h2:file:C:/temp/sh-demo/stockholdings" -user sa
+  -password "" -sql "update dividend_event set detail_status='FOUND', 
+  detail_cash_per_share=5.5, detail_stock_per_thousand=0 where market='TWSE' and
+  code='2330' and ex_date='2025-03-18'"
+  3. 用副本啟動，並關掉除權息同步：
+  $env:SPRING_DATASOURCE_URL="jdbc:h2:file:C:/temp/sh-demo/stockholdings";
+  $env:DIVIDEND_SYNC_ENABLED="false"; ./mvnw spring-boot:run
+  4. 預期看到：
+     - http://localhost:8080/holdings/10：除權息表 2025-03-18
+       那一列的來源是「官方（待確認）」，下面有小字「明細和參考價對不上，請以券
+       商入帳為準」。現金股利的數字和改之前一樣，其他列只顯示「官方」。
+     - http://localhost:8080/holdings：清單頁沒有「待確認」。
+     - http://localhost:8080/api/v2/holdings/10：dividends 裡那一筆照常是
+       "source":"OFFICIAL"，沒有多出欄位。
+     - WARN log 只在同步寫入明細時才記，這個步驟不會出現，由
+       DividendEventWriterTest 驗證。
+
+  3. 測試結果
+
+  相關的 10 個類別都通過：
+
+  測試類別: DividendDetailCheckTest
+  結果: 27 通過（新檔）
+  這次新增的內容: 12 筆真實資料，含 6446 −0.025、7610 −0.067、2330 +0.00998；4
+    個邊界；配股單位差 1000 倍（兩個方向）；C 讀成 0、C 讀成每股認購金額；缺值
+    ×4；ambiguous；配股率 ≤ −100%
+  ────────────────────────────────────────
+  測試類別: TwseDividendDetailClientTest
+  結果: 21 通過
+  這次新增的內容: 新增 10 筆實測 JSON 的解析。用 isEqualTo
+    比對，連小數位數都要和原始字串相同
+  ────────────────────────────────────────
+  測試類別: DividendEventWriterTest
+  結果: 3 通過（新檔）
+  這次新增的內容: 對不上時記
+    WARN，內容有代號、日期、C、S、反推值、列表值、差距，數字照常存；一致時不記；
+  查不到時不記
+  ────────────────────────────────────────
+  測試類別: DividendConsistencyServiceTest
+  結果: 4 通過（新檔）
+  這次新增的內容: —
+  ────────────────────────────────────────
+  測試類別: HoldingWebControllerTest
+  結果: 14 通過
+  這次新增的內容: 待確認那一筆顯示標記和說明，一致的只顯示「官方」，清單頁不顯示
+  ────────────────────────────────────────
+  測試類別: ApiV2ReadTest
+  結果: 5 通過
+  這次新增的內容: 有對不上的事件時，dividends 的 JSON 和寫死的字串完全相同
+  ────────────────────────────────────────
+  測試類別: DividendSyncServiceTest、DividendReplayIntegrationTest、DatabaseDivi
+  dendEventProviderTest、CsrfProtectionTest
+  結果: 23、5、2、8 通過
+  這次新增的內容: 迴歸測試
+
+  請你自己跑一次全部的 ./mvnw test。
+
+  4. 文件草稿（同意後才寫入）
+
+  README.md 第 81 行之後，「官方」下面加兩行。第二行是配股精度的說明：
+    - 官方：官方公布的數字
+      - 官方（待確認）：上市股票的明細和證交所的「減除股利參考價」對不上，可能是
+  官方資料或本系統解析有誤。數字照常計入，請以券商實際入帳為準
+      - 上市股票的配股：證交所明細的「每千股配股」只顯示到小數 1
+  位，官方實際的配股率可能有更多小數，最多相差每千股 0.05
+  股。持股較多時，算出的配股股數可能和實際入帳差幾股（大約每 2 萬股差 1
+  股），請以券商入帳為準
+  推算：0.05‰ ＝ 每股 0.00005 股，所以每 20,000 股最多差 1 股，10 萬股最多差 5
+  股。
+
+  API.md 第 153 行（source 欄位那一列）的表格下方：
+  -
+  網頁會在上市除權息的明細和參考價對不上時，把來源顯示成「官方（待確認）」。API
+  不提供這個欄位，數字和 `source` 照常回傳。
+
+  REVIEW.md「交卷後的修補」最後：
+  ### 上市除權息明細和列表參考價的一致性比對
+
+  交卷後我回顧時發現：上市事件只要查到明細，就完全採用明細的現金股利和配股，沒有
+  和列表交叉比對。如果是我們自己解析錯（欄位對錯、「每千股」和「每股」搞混、官方
+  改格式），系統不會發現，只會默默算出錯的股利。
+
+  我做的決定：
+  - 用證交所公布的公式，從明細反推「減除股利參考價」，和列表比對。對不上時只記 l
+  og、在網頁標記「官方（待確認）」，不自動修正：對不上時分不出是明細錯還是列表錯
+  - App 不顯示這個提示，因為要改 API 欄位
+  - 不新增資料表欄位，打開頁面時用已經存的值重新比對
+  - 誤差範圍用真實資料決定：官方的參考價是無條件捨去到 2 位（本機 4,867
+  筆列表全部符合）；明細的每千股配股只顯示到小數 1 位（實測 6446、7610 因此差了
+  −0.025、−0.067），所以範圍由這個顯示精度推算，並取 2 倍當安全係數
+  - 限制：高價、高配股時，每股約 0.6
+  元以下的現金股利錯誤不保證抓得到；配股單位、欄位對錯這類解析錯誤一定抓得到
+  驗證時沒有發現現有的解析錯誤，所以不列「AI 犯過的錯」。
+
+  src/test/resources/dividends/README.md：
+  - 第 5 行「取得時間」改成：
+  取得時間：2026-11-25 03:08～03:09（台北）；明細比對用的 10 筆是 2026-12-06
+  18:02（台北）。內容都未修改。
+  - 表格最後加 10 列：
+  | `twse-twt49u-detail-1519-20240725.json` | 上市明細，權息、高價（現金 6
+  元、每千股 100 股）；2026-12-06 取得 | `https://www.twse.com.tw/rwd/zh/exRight
+  /TWT49UDetail?STK_NO=1519&T1=20240725&response=json` |
+  | `twse-twt49u-detail-1808-20240926.json` | 上市明細，權息、高配股（現金 3
+  元、每千股 1,200 股）；2026-12-06 取得 | `https://www.twse.com.tw/rwd/zh/exRig
+  ht/TWT49UDetail?STK_NO=1808&T1=20240926&response=json` |
+  | `twse-twt49u-detail-3056-20230818.json` | 上市明細，權息、高配股、低價（現金
+  4.1 元、每千股 410 股）；2026-12-06 取得 | `https://www.twse.com.tw/rwd/zh/ex
+  Right/TWT49UDetail?STK_NO=3056&T1=20230818&response=json` |
+  | `twse-twt49u-detail-2597-20240814.json` | 上市明細，權（每千股 400
+  股）；2026-12-06 取得 | `https://www.twse.com.tw/rwd/zh/exRight/TWT49UDetail?S
+  TK_NO=2597&T1=20240814&response=json` |
+  | `twse-twt49u-detail-6446-20260709.json` |
+  上市明細，權息、高價，配股有小數（現金 1.490152 元、每千股 109.3
+  股）；2026-12-06 取得 | `https://www.twse.com.tw/rwd/zh/exRight/TWT49UDetail?S
+  TK_NO=6446&T1=20260709&response=json` |
+  | `twse-twt49u-detail-6669-20260902.json` |
+  上市明細，權、最高價、最高配股（每千股 1,982.8 股，有千分位）；2026-12-06 取得
+  | `https://www.twse.com.tw/rwd/zh/exRight/TWT49UDetail?STK_NO=6669&T1=2026090
+  2&response=json` |
+  | `twse-twt49u-detail-7610-20260713.json` |
+  上市明細，權息、有現金增資、高價（現金 0.5 元、每千股 200.1 股、每股認購 1,400
+  元）；2026-12-06 取得 | `https://www.twse.com.tw/rwd/zh/exRight/TWT49UDetail?
+  STK_NO=7610&T1=20260713&response=json` |
+  | `twse-twt49u-detail-2614-20261006.json` | 上市明細，權息、有現金增資（現金
+  0.4 元、每千股 80 股）；2026-12-06 取得 | `https://www.twse.com.tw/rwd/zh/exRi
+  ght/TWT49UDetail?STK_NO=2614&T1=20261006&response=json` |
+  | `twse-twt49u-detail-6191-20250718.json` | 上市明細，息、有現金增資（現金
+  3.010103 元）；2026-12-06 取得 | `https://www.twse.com.tw/rwd/zh/exRight/TWT49
+  UDetail?STK_NO=6191&T1=20250718&response=json` |
+  | `twse-twt49u-detail-3311-20250619.json` |
+  上市明細，只有現金增資、沒有配股；2026-12-06 取得 | `https://www.twse.com.tw/r
+  wd/zh/exRight/TWT49UDetail?STK_NO=3311&T1=20250619&response=json` |
+
+  5. 還沒做的部分
+
+  - 上面的文件草稿，等你同意才寫入。
+  - 全部的 ./mvnw test 和第 2 節 B 的畫面驗證，等你執行。
+  - WARN log 只在同步寫入明細時記錄，實際環境裡要等某一筆上市明細被查到時才看得
+    到。目前只有測試驗證過。
+
+  6. 建議的 commit 分法
+
+  PROPOSAL-dividend-detail-consistency.md、osv-*.json 都不加進任何 commit。每個
+  commit 的 main 和 test 都放在一起，單獨 checkout 也能編譯、測試通過。
+
+  順序: 1
+  檔案: calc/DividendDetailCheck.java、calc/DividendDetailCheckTest.java
+  訊息: feat: 交卷後 上市除權息明細和減除股利參考價的比對規則
+  ────────────────────────────────────────
+  順序: 2
+  檔案:
+  entity/DividendEvent.java、service/DividendEventWriter.java、service/DividendC
+  onsistencyService.java、dto/DividendRow.java、controller/HoldingWebController.
+  java、templates/holding-detail.html、DividendEventWriterTest.java、DividendCon
+  sistencyServiceTest.java、HoldingWebControllerTest.java、ApiV2ReadTest.java
+  訊息: feat: 交卷後 明細和參考價對不上時記 log，明細頁顯示「官方（待確認）」
+  ────────────────────────────────────────
+  順序: 3
+  檔案: 10 個
+    twse-twt49u-detail-*.json、TwseDividendDetailClientTest.java、src/test/resou
+  rces/dividends/README.md
+  訊息: test: 交卷後 新增 10 筆上市除權息明細實測資料與解析測試
+  ────────────────────────────────────────
+  順序: 4
+  檔案: README.md、API.md、REVIEW.md
+  訊息: docs: 交卷後 README、API.md、REVIEW 補上明細和參考價比對的說明
+
+  說明：
+  - dividends/README.md 是在說明那 10 個 JSON 檔，我建議放在第 3 個
+    commit，資料和說明一起進版本。如果你希望它歸在文件，就移到第 4 個。
+  - 第 1 個 commit 的測試註解提到「解析結果在 TwseDividendDetailClientTest
+    驗證」，那個測試在第 3 個 commit 才加入。這只是註解，不影響編譯和測試。
+
+  建議（未實作）
+
+  - 沒有現金增資時，可以用列表的「權值+息值」（6
+    位小數）反推更精確的配股率，取代明細的 1
+    位小數。這會改變採用數字的規則，另外開 PR 討論。
+  - 上櫃也做比對。
+  - 清單頁也顯示「待確認」。
+  - 「股利資料更新中」的判斷改用 detailCandidates。
+  - DividendSourceRule 在有現金增資、沒有明細時，估算的配股率會偏高（最多約 0.01
+    ÷ 參考價）。
+
+✻ Churned for 8m 54s · done 下午6:26
+
+※ recap: 我們在做 PR A，比對上市除權息明細和列表參考價，在 `feat/dividend-detail-consistency` 分支上，程式和相關測試都完成了，還沒 commit。下一步請你跑 `./mvnw test`，並看過 README、API.md、REVIEW 和測試資料的文件草稿，回覆同意我才寫入。 (turn off recaps in /config)
+
+> A我測試了，A全部通過，B可以代替我進行測試嗎?                                  
+
+● 可以，我來執行 B。做法如下，都不會動到 repo 和 data/：
+
+  - 資料庫一律用複製到暫存資料夾的副本。
+  - 伺服器改用 8081 埠，避免和你可能正在跑的 8080 衝突。
+  - 關掉行情和除權息排程，不對官方發出請求。
+  - 先在還沒改的副本上抓一次 /api/v2，改完資料後再抓一次，比對兩次的 JSON
+    是否完全相同。
+
+  先確認 8080 有沒有在用，以及關掉行情排程的設定名稱。
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 8080 埠沒有在用、伺服器也沒開，所以可以安全複製資料庫；我接著會把三個 BASE_URL
+  指向本機一個關閉的埠，再打包成 jar。 · summary
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 第一次啟動，用還沒改過的副本：
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+● 伺服器起來了。先抓改資料之前的 API 和明細頁。
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● Stop the server, apply the change to the copy, and restart.
+
+● Stop Task
+  ⎿  S="C:/Users/Ping/AppData/Local/Temp/claude/s/270990731727/scratchpad"
+     && SERVER_PORT=8081
+     SPRING_DATASOURCE_URL="jdbc:h2:file:$S/sh-demo/stockholdings"
+     DIVIDEND… · stopped
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+● 反推值是 970 − 5.5 ＝ 964.50，列表值是 965.49，差距 −0.99，超過下限
+  −0.107，應該會被判成對不上。用改過的副本重新啟動。
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+● 結果都符合預期。再確認兩件事：打開頁面時沒有寫 WARN
+  log，以及其他除權息列仍然只顯示「官方」。確認完就關掉伺服器。
+  Ran 1 shell command (ctrl+o to expand)
+
+● Stop Task
+  ⎿  S="C:/Users/Ping/AppData/Local/Temp/claude/s/270990731727/scratchpad"
+     && SERVER_PORT=8081
+     SPRING_DATASOURCE_URL="jdbc:h2:file:$S/sh-demo/stockholdings"
+     DIVIDEND… · stopped
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 等一下，剛才的 git status 輸出裡沒有 PROPOSAL-dividend-detail-consistency.md
+  和 osv-*.json。先確認這三個檔案還在。
+
+  Ran 1 shell command (ctrl+o to expand)
+
+● 三個檔案都不見了。我沒有執行任何刪除它們的指令，先找原因，不要猜。
+
+  Ran 2 shell commands (ctrl+o to expand)
+
+● B 已經代你跑完，全部符合預期。repo 和 data/ 都沒有被動到。另外發現一件事要先跟
+  你確認：專案根目錄的三個檔案不見了，說明在最後。
+
+  B 的結果
+
+  做法：
+  - 把 data/ 複製到暫存資料夾，改的是副本，data/ 的修改時間仍然是
+    17:36，沒被碰過。
+  - 用 8081 埠啟動，除權息同步和行情排程都關掉，三個官方網址都指向本機一個關閉的
+    埠，所以沒有對外發出任何請求。
+  - 啟動兩次：第一次用沒改過的副本，抓 API
+    和頁面當「改之前」的對照。接著在副本上把 2330 在 2025-03-18
+    那一筆的明細現金股利改成 5.5（實際是 4.50002）：反推值 964.50、列表值
+    965.49、差距 −0.99，超過下限 −0.107。第二次用改過的副本啟動。
+
+  ┌─────────────────────┬─────────────────────────┬─────────────────────────┐
+  │      檢查項目       │          預期           │          結果           │
+  ├─────────────────────┼─────────────────────────┼─────────────────────────┤
+  │ 明細頁 /holdings/10 │                         │ ✅ <span>官方（待確認） │
+  │  的 2025-03-18      │ 來源顯示「官方（待確認  │ </span> 加上「明細和參  │
+  │ 那一列              │ ）」，下面有小字        │ 考價對不上，請以券商入  │
+  │                     │                         │ 帳為準」，各出現 1 次   │
+  ├─────────────────────┼─────────────────────────┼─────────────────────────┤
+  │                     │                         │ ✅ 可參與 1,000         │
+  │ 那一列的數字        │ 不變                    │ 股、現金 4,500、配股 0  │
+  │                     │                         │ 股，和改之前相同        │
+  ├─────────────────────┼─────────────────────────┼─────────────────────────┤
+  │                     │                         │ ✅ 改之前 11            │
+  │ 其他除權息列        │ 只顯示「官方」          │ 列「官方」，改之後 10   │
+  │                     │                         │ 列「官方」加 1          │
+  │                     │                         │ 列「待確認」            │
+  ├─────────────────────┼─────────────────────────┼─────────────────────────┤
+  │ 清單頁 /holdings    │ 沒有「待確認」          │ ✅ 出現 0 次            │
+  ├─────────────────────┼─────────────────────────┼─────────────────────────┤
+  │                     │                         │ ✅ 兩次的回應逐 byte    │
+  │ /api/v2/holdings/10 │ JSON 和改之前完全一樣   │ 比對（cmp）完全相同，那 │
+  │                     │                         │ 一筆仍是 "source":"OFFI │
+  │                     │                         │ CIAL"、"cash":4500      │
+  ├─────────────────────┼─────────────────────────┼─────────────────────────┤
+  │ 打開頁面時不寫 log  │ 沒有 WARN               │ ✅ log                  │
+  │                     │                         │ 裡沒有任何「對不上」    │
+  └─────────────────────┴─────────────────────────┴─────────────────────────┘
+
+  WARN log 只在同步寫入明細時才記，這次驗證沒辦法觸發，由
+  DividendEventWriterTest 驗證。
+
+  要先確認：三個檔案不見了
+
+  專案根目錄的
+  PROPOSAL-dividend-detail-consistency.md、osv-query.json、osv-result.json
+  目前都不存在。
+
+  - 專案根目錄的修改時間是 18:39:45。那時我沒有在執行任何指令：上一次是 18:26
+    回報實作結果，這一輪第一個指令在 18:42 之後。
+  - 我這段期間對 git 只做過 git add -N src 加 git reset 
+    -q（18:26，只會取消暫存，不會刪除未追蹤的檔案）。
+  - 同樣是未追蹤的新 Java 檔和 10 個 JSON 都還在，所以不像是 git clean
+    之類的整批清除。
+
+  請問是你移走或刪掉的嗎？如果不是，要我幫忙找原因嗎？PROPOSAL-dividend-detail-c
+  onsistency.md 的內容我都還有，需要的話可以重新寫回去。osv-*.json
+  不是我產生的，我沒辦法還原。
+
+  接下來
+
+  - 文件草稿（README 兩處、API.md、REVIEW.md、src/test/resources/dividends/READM
+    E.md）還在等你同意。
+  - commit 分法照上一則回覆的 4 個 commit。
+
+✻ Brewed for 1m 52s · done 下午6:43
+
+> 是我移除的                                                                    
+
+● 了解，三個檔案是你移除的，就
+
+∷ Interrupted · What should Claude do instead?
+
+> 文件草稿同意，請照以下調整後寫入：                                            
+                                                                                
+  1. README.md：配股精度那一行不要放在「官方」底下。改成和「單筆現金股利 20,000 
+  元以上時會提示…」同一層，放在它後面，因為它講的是配股的計算限制，不是一種資   
+  料來源。                                                                      
+     文字的「大約每 2 萬股差 1 股」改成「最多每 2 萬股差 1 股」。               
+     「官方（待確認）」維持放在「官方」底下。                                   
+  2. REVIEW.md：「我做的決定」最後補一點：                                      
+     - 另外發現：明細的配股數只到小數 1                                         
+  位，持股多時算出的配股可能和實際入帳差幾股。這次只在 README                   
+  說明；用列表反推更精確的配股率，會改變採用數字的規則，另外開 PR 討論。        
+  3. API.md、src/test/resources/dividends/README.md：照草稿寫入。               
+                                                                                
+  commit 分法調整順序：                                                         
+  1. test: 交卷後 新增 10 筆上市除權息明細實測資料與解析測試（10 個             
+  JSON、TwseDividendDetailClientTest、dividends/README.md）                     
+  2. feat: 交卷後 上市除權息明細和減除股利參考價的比對規則                      
+  3. feat: 交卷後 明細和參考價對不上時記 log，明細頁顯示「官方（待確認）」      
+  4. docs: 交卷後 README、API.md、REVIEW 補上明細和參考價比對的說明             
+                                                                                
+  寫完文件後回報 git status，確認 PROPOSAL-dividend-detail-consistency.md 和    
+  osv-*.json 都沒有被加進去。不要 commit。                                      
+
+  Read 3 files (ctrl+o to expand)
+
+● Update(README.md)
+  ⎿  Added 2 lines
+      79    日期旁會標示「推估」。實際交易日可能更早，請按「修改」改成實
+          際日期，除權息才會算對。
+      80  - **除權息**：列出持有期間的每一次除權息（除權息日、種類、可參
+          與股數、現金股利、配股）和資料來源：
+      81    - 官方：官方公布的數字
+      82 +    - 官方（待確認）：上市股票的明細和證交所的「減除股利參考價 
+         +」對不上，可能是官方資料或本系統解析有誤。數字照常計入，請以券 
+         +商實際入帳為準                                                 
+      83    - 估算：官方沒有明細，用參考價估算
+      84    - 無法取得：抓不到資料，**不計入**現金股利和配股
+      85    - 單筆現金股利 20,000 元以上時會提示「入帳時會先扣 2.11% 二代
+          健保補充保費」（只是提示，計算不扣）
+      86 +  - 上市股票的配股：證交所明細的「每千股配股」只顯示到小數 1 位
+         +，官方實際的配股率可能有更多小數，最多相差每千股 0.05 股。持股 
+         +較多時，算出的配股股數可能和實際入帳差幾股（最多每 2 萬股差 1  
+         +股），請以券商入帳為準                                         
+      87 
+      88  ## 收盤價怎麼更新
+      89 
+
+● Update(API.md)
+  ⎿  Added 2 lines
+      152  | `stock_shares` | 這次配到的股數；`source` 是 `UNAVAILABLE`
+           時是 `null` |
+      153  | `source` | `OFFICIAL`：官方數字<br>`ESTIMATED`：官方沒有明細
+           ，用參考價估算的<br>`UNAVAILABLE`：無法取得，**不計入**股利和
+           配股。請在畫面上提示使用者 |
+      154 
+      155 +- 網頁會在上市除權息的明細和參考價對不上時，把來源顯示成「官方
+          +（待確認）」。API 不提供這個欄位，數字和 `source` 照常回傳。  
+      156 +                                                              
+      157  找不到持股時回 404 `NOT_FOUND`。已賣光的持股照樣查得到。
+      158 
+      159  ### 2.3 GET /api/v2/summary
+
+● Update(src\test\resources\dividends\README.md)
+  ⎿  Added 1 line, removed 1 line
+      2 
+      3  這些檔案是從官方網站實際取得的回應，只給單元測試使用。單元測試不
+         連網（題目規定），改用這些檔案模擬官方回應。
+      4 
+      5 -取得時間：2026-11-25 03:08～03:09（台北），內容未修改。         
+      5 +取得時間：2026-11-25 03:08～03:09（台北）；明細比對用的 10 筆是 
+        +2026-12-06 18:02（台北）。內容都未修改。                        
+      6 
+      7  ## 檔案來源
+      8 
+
+● Update(src\test\resources\dividends\README.md)
+  ⎿  Added 10 lines
+      16  | `twse-twt49u-detail-9999-not-found.json` | 上市明細查不到（不
+          存在的代號） | `https://www.twse.com.tw/rwd/zh/exRight/TWT49UDe
+          tail?STK_NO=9999&T1=20250722&response=json` |
+      17  | `tpex-ex-daily-q-20250601-20250731.json` | 上櫃列表，題目例子
+          的期間（8069 除息 4.99013930），共 481 列 | `https://www.tpex.o
+          rg.tw/www/zh-tw/bulletin/exDailyQ?startDate=2025/06/01&endDate=
+          2025/07/31&response=json` |
+      18  | `tpex-ex-daily-q-20250127-20250131-no-data.json` | 上櫃列表沒
+          有資料（2025 春節） | `https://www.tpex.org.tw/www/zh-tw/bullet
+          in/exDailyQ?startDate=2025/01/27&endDate=2025/01/31&response=js
+          on` |
+      19 +| `twse-twt49u-detail-1519-20240725.json` | 上市明細，權息、高 
+         +價（現金 6 元、每千股 100 股）；2026-12-06 取得 | `https://www.
+         +twse.com.tw/rwd/zh/exRight/TWT49UDetail?STK_NO=1519&T1=20240725
+         +&response=json` |                                              
+      20 +| `twse-twt49u-detail-1808-20240926.json` | 上市明細，權息、高 
+         +配股（現金 3 元、每千股 1,200 股）；2026-12-06 取得 | `https://
+         +www.twse.com.tw/rwd/zh/exRight/TWT49UDetail?STK_NO=1808&T1=2024
+         +0926&response=json` |                                          
+      21 +| `twse-twt49u-detail-3056-20230818.json` | 上市明細，權息、高 
+         +配股、低價（現金 4.1 元、每千股 410 股）；2026-12-06 取得 | `ht
+         +tps://www.twse.com.tw/rwd/zh/exRight/TWT49UDetail?STK_NO=3056&T
+         +1=20230818&response=json` |                                    
+      22 +| `twse-twt49u-detail-2597-20240814.json` | 上市明細，權（每千 
+         +股 400 股）；2026-12-06 取得 | `https://www.twse.com.tw/rwd/zh/
+         +exRight/TWT49UDetail?STK_NO=2597&T1=20240814&response=json` |  
+      23 +| `twse-twt49u-detail-6446-20260709.json` | 上市明細，權息、高 
+         +價，配股有小數（現金 1.490152 元、每千股 109.3 股）；2026-12-06
+         + 取得 | `https://www.twse.com.tw/rwd/zh/exRight/TWT49UDetail?ST
+         +K_NO=6446&T1=20260709&response=json` |                         
+      24 +| `twse-twt49u-detail-6669-20260902.json` | 上市明細，權、最高 
+         +價、最高配股（每千股 1,982.8 股，有千分位）；2026-12-06 取得 | 
+         +`https://www.twse.com.tw/rwd/zh/exRight/TWT49UDetail?STK_NO=666
+         +9&T1=20260902&response=json` |                                 
+      25 +| `twse-twt49u-detail-7610-20260713.json` | 上市明細，權息、有 
+         +現金增資、高價（現金 0.5 元、每千股 200.1 股、每股認購 1,400 元
+         +）；2026-12-06 取得 | `https://www.twse.com.tw/rwd/zh/exRight/T
+         +WT49UDetail?STK_NO=7610&T1=20260713&response=json` |           
+      26 +| `twse-twt49u-detail-2614-20261006.json` | 上市明細，權息、有 
+         +現金增資（現金 0.4 元、每千股 80 股）；2026-12-06 取得 | `https
+         +://www.twse.com.tw/rwd/zh/exRight/TWT49UDetail?STK_NO=2614&T1=2
+         +0261006&response=json` |                                       
+      27 +| `twse-twt49u-detail-6191-20250718.json` | 上市明細，息、有現 
+         +金增資（現金 3.010103 元）；2026-12-06 取得 | `https://www.twse
+         +.com.tw/rwd/zh/exRight/TWT49UDetail?STK_NO=6191&T1=20250718&res
+         +ponse=json` |                                                  
+      28 +| `twse-twt49u-detail-3311-20250619.json` | 上市明細，只有現金 
+         +增資、沒有配股；2026-12-06 取得 | `https://www.twse.com.tw/rwd/
+         +zh/exRight/TWT49UDetail?STK_NO=3311&T1=20250619&response=json` 
+         +|                                                              
+      29 
+      30  ## 格式重點
+      31 
+
+● Bash(cat >> REVIEW.md <<'EOF'…)
+  ⎿  ��配股單位、欄位對錯這類解析錯誤一定抓得到
+     - 另外發現：明細的配股數只到小數 1
+     位，持股多時算出的配股可能和實際入帳
+     差幾股。這次只在 README 說明；用列表反推更精確的配股率，會改變採用數字
+     … +33 lines (ctrl+o to expand)
+  ⎿  Updated REVIEW.md +12
+      349  | # | 錯誤 | 怎麼發現 | 處理 |
+      350  |---|---|---|---|
+      351  | 1 | 第 6 題 4c 階段設計補抓檢查時，條件只有「有年份完全沒有
+           紀錄」，沒考慮到新增之前沒人持有的上市股票時，會出現「年份都抓
+           過、但明細還在待查」的情況。我當時也同意了這個設計 | 交卷後我
+           回顧時發現 | 補抓檢查加上「有待查的上市明細」條件（`b9003a0`）
+            |
+      352 +                                                              
+      353 +### 上市除權息明細和列表參考價的一致性比對                    
+      354 +                                                              
+      355 +交卷後我回顧時發現：上市事件只要查到明細，就完全採用明細的現金
+          +股利和配股，沒有和列表交叉比對。如果是我們自己解析錯（欄位對錯
+          +、「每千股」和「每股」搞混、官方改格式），系統不會發現，只會默
+          +默算出錯的股利。                                              
+      356 +                                                              
+      357 +我做的決定：                                                  
+      358 +- 用證交所公布的公式，從明細反推「減除股利參考價」，和列表比對
+          +。對不上時只記 log、在網頁標記「官方（待確認）」，不自動修正：
+          +對不上時分不出是明細錯還是列表錯                              
+      359 +- App 不顯示這個提示，因為要改 API 欄位                       
+      360 +- 不新增資料表欄位，打開頁面時用已經存的值重新比對            
+      361 +- 誤差範圍用真實資料決定：官方的參考價是無條件捨去到 2 位（本 
+          +機 4,867 筆列表全部符合）；明細的每千股配股只顯示到小數 1 位（
+          +實測 6446、7610 因此差了 −0.025、−0.067），所以範圍由這個顯示 
+          +精度推算，並取 2 倍當安全係數                                 
+      362 +- 限制：高價、高配股時，每股約 0.6 元以下的現金股利錯誤不保證 
+          +抓得到；配股單位、欄位對錯這類解析錯誤一定抓得到              
+      363 +- 另外發現：明細的配股數只到小數 1 位，持股多時算出的配股可能 
+          +和實際入帳差幾股。這次只在 README 說明；用列表反推更精確的配股
+          +率，會改變採用數字的規則，另外開 PR 討論                      
+  ⎿  Referenced file src\test\java\io\hsiaopingkuo\stockholdings\controller\Hold
+     ingWebControllerTest.java
+  ⎿  Referenced file 
+     src\test\java\io\hsiaopingkuo\stockholdings\api\ApiV2ReadTest.java
+  ⎿  Read src\test\java\io\hsiaopingkuo\stockholdings\service\DividendConsistenc
+     yServiceTest.java (105 lines)
+  ⎿  Read src\test\java\io\hsiaopingkuo\stockholdings\service\DividendEventWrite
+     rTest.java (124 lines)
+  ⎿  Referenced file src\main\resources\templates\holding-detail.html
+
+● 四份文件都照你的調整寫好了，沒有 commit、沒有 stage。git status 裡沒有
+  PROPOSAL-dividend-detail-consistency.md，也沒有 osv-*.json。
+
+  寫入內容
+
+  檔案: README.md
+  變更: +2
+    行。「官方（待確認）」放在「官方」底下。配股精度那行改成和「單筆現金股利
+    20,000 元以上…」同一層，放在它後面，文字用「最多每 2 萬股差 1 股」
+  ────────────────────────────────────────
+  檔案: API.md
+  變更: +2 行。在 dividends 欄位表格下方加一行說明，照草稿寫入
+  ────────────────────────────────────────
+  檔案: REVIEW.md
+  變更: +12
+    行。在「交卷後的修補」最後加一個小節，「我做的決定」最後補了「另外發現：…另
+  外開
+    PR 討論」
+  ────────────────────────────────────────
+  檔案: src/test/resources/dividends/README.md
+  變更: 改「取得時間」那一行，表格多 10 列
+
+  git status
+
+   M API.md
+   M README.md
+   M REVIEW.md
+   M src/main/java/.../controller/HoldingWebController.java
+   M src/main/java/.../dto/DividendRow.java
+   M src/main/java/.../entity/DividendEvent.java
+   M src/main/java/.../service/DividendEventWriter.java
+   M src/main/resources/templates/holding-detail.html
+   M src/test/java/.../api/ApiV2ReadTest.java
+   M src/test/java/.../controller/HoldingWebControllerTest.java
+   M src/test/java/.../quote/TwseDividendDetailClientTest.java
+   M src/test/resources/dividends/README.md
+  ?? src/main/java/.../calc/DividendDetailCheck.java
+  ?? src/main/java/.../service/DividendConsistencyService.java
+  ?? src/test/java/.../calc/DividendDetailCheckTest.java
+  ?? src/test/java/.../service/DividendConsistencyServiceTest.java
+  ?? src/test/java/.../service/DividendEventWriterTest.java
+  ?? src/test/resources/dividends/twse-twt49u-detail-*.json（10 個）
+
+  commit 分法（照你調整後的順序）
+
+  順序: 1
+  檔案: 10 個
+    twse-twt49u-detail-*.json、TwseDividendDetailClientTest.java、src/test/resou
+  rces/dividends/README.md
+  訊息: test: 交卷後 新增 10 筆上市除權息明細實測資料與解析測試
+  ────────────────────────────────────────
+  順序: 2
+  檔案: DividendDetailCheck.java、DividendDetailCheckTest.java
+  訊息: feat: 交卷後 上市除權息明細和減除股利參考價的比對規則
+  ────────────────────────────────────────
+  順序: 3
+  檔案: DividendEvent.java、DividendEventWriter.java、DividendConsistencyService
+  .java、DividendRow.java、HoldingWebController.java、holding-detail.html、Divid
+  endEventWriterTest.java、DividendConsistencyServiceTest.java、HoldingWebContro
+  llerTest.java、ApiV2ReadTest.java
+  訊息: feat: 交卷後 明細和參考價對不上時記 log，明細頁顯示「官方（待確認）」
+  ────────────────────────────────────────
+  順序: 4
+  檔案: README.md、API.md、REVIEW.md
+  訊息: docs: 交卷後 README、API.md、REVIEW 補上明細和參考價比對的說明
+
+  照新的順序，DividendDetailCheckTest 的註解提到的
+  TwseDividendDetailClientTest，在第 1 個 commit
+  就已經存在了。上一則回覆提到的「註解早於被引用的測試」這個問題就沒有了。
+
+  提醒
+
+  - ai-log：這段對話記得匯出放進去，commit 前檢查有沒有密碼或 token。
+  - TESTLOG：B 的實際操作沒有發現問題，這次沒有要記的。
+  - 網頁測試預期值算錯（2,000 寫成 2,020），是單元測試抓到的，所以不進
+    TESTLOG。要不要記進 REVIEW 的「AI 犯過的錯」，由你決定。
+
+✻ Cooked for 43s · done 下午6:49
