@@ -55,6 +55,7 @@ class DividendSyncSchedulerTest {
 		clock = new MutableClock(LocalDateTime.of(2026, 11, 24, 7, 30));
 		syncService = mock(DividendSyncService.class);
 		given(syncService.syncMarket(any())).willAnswer(call -> result(call.getArgument(0), Outcome.COMPLETED));
+		given(syncService.syncDetailsOnly(any())).willAnswer(call -> result(call.getArgument(0), Outcome.COMPLETED));
 		refreshService = mock(QuoteRefreshService.class);
 		given(refreshService.state(Market.TWSE)).willReturn(twseState);
 		given(refreshService.state(Market.TPEX)).willReturn(tpexState);
@@ -142,13 +143,78 @@ class DividendSyncSchedulerTest {
 	// ===== 補抓 =====
 
 	@Test
-	void 補抓_沒有缺的年份_不同步也不發請求() {
+	void 補抓_沒有缺的年份也沒有待查明細_不同步也不發請求() {
 		given(syncService.hasMissingYears(Market.TWSE)).willReturn(false);
+		given(syncService.hasPendingDetails(Market.TWSE)).willReturn(false);
 
 		scheduler().runBackfillCheck(Market.TWSE);
 
 		verify(syncService, never()).syncMarket(any());
+		verify(syncService, never()).syncDetailsOnly(any());
 		verifyNoInteractions(taskScheduler);
+	}
+
+	@Test
+	void 補抓_沒有缺的年份但有待查明細_只查明細() {
+		given(syncService.hasMissingYears(Market.TWSE)).willReturn(false);
+		given(syncService.hasPendingDetails(Market.TWSE)).willReturn(true);
+
+		scheduler().runBackfillCheck(Market.TWSE);
+
+		verify(syncService).syncDetailsOnly(Market.TWSE);
+		verify(syncService, never()).syncMarket(any());
+		verifyNoInteractions(taskScheduler);
+	}
+
+	@Test
+	void 補抓_有缺的年份_跑完整一輪_不另外只查明細() {
+		given(syncService.hasMissingYears(Market.TWSE)).willReturn(true);
+		given(syncService.hasPendingDetails(Market.TWSE)).willReturn(true);
+
+		scheduler().runBackfillCheck(Market.TWSE);
+
+		verify(syncService).syncMarket(Market.TWSE);
+		verify(syncService, never()).syncDetailsOnly(any());
+	}
+
+	@Test
+	void 只查明細_冷卻中跳過_也不另外排() {
+		twseState.startCooldown(taipei(24, 7, 50));
+		given(syncService.hasPendingDetails(Market.TWSE)).willReturn(true);
+
+		scheduler().runBackfillCheck(Market.TWSE);
+
+		verify(syncService, never()).syncDetailsOnly(any());
+		verifyNoInteractions(taskScheduler);
+	}
+
+	@Test
+	void 只查明細_拿不到市場鎖就跳過_也不另外排() {
+		given(syncService.hasPendingDetails(Market.TWSE)).willReturn(true);
+		assertThat(marketLocks.tryAcquire(Market.TWSE)).isTrue();
+		try {
+			scheduler().runBackfillCheck(Market.TWSE);
+		} finally {
+			marketLocks.release(Market.TWSE);
+		}
+
+		verify(syncService, never()).syncDetailsOnly(any());
+		verifyNoInteractions(taskScheduler);
+	}
+
+	@Test
+	void 只查明細被擋_這個市場開始冷卻() {
+		clock = new MutableClock(LocalDateTime.of(2026, 11, 24, 13, 40));
+		given(syncService.hasPendingDetails(Market.TWSE)).willReturn(true);
+		given(syncService.syncDetailsOnly(Market.TWSE)).willReturn(result(Market.TWSE, Outcome.BLOCKED));
+
+		scheduler().runBackfillCheck(Market.TWSE);
+
+		assertThat(twseState.cooldownUntil()).isEqualTo(taipei(24, 14, 10));
+		assertThat(tpexState.isCoolingDown(clock.instant())).isFalse();
+		// 鎖有放掉：行情或下一輪拿得到
+		assertThat(marketLocks.tryAcquire(Market.TWSE)).isTrue();
+		marketLocks.release(Market.TWSE);
 	}
 
 	@Test

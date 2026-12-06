@@ -21,26 +21,32 @@ import io.hsiaopingkuo.stockholdings.quote.HolidayCalendar;
  * 除權息同步的排程（第 6 題第 4c 階段）。每個市場三種觸發：
  * - 啟動：等那個市場「行情的啟動輪」結束才跑（QuoteRefreshScheduler 通知），兩邊不會同時打同一個市場
  * - 每日：每個交易日 07:30（台北時間）；休市日跳過
- * - 補抓：每 30 分鐘檢查一次，只有「有年份完全沒有紀錄」時才跑，平常只讀資料庫、不發請求
+ * - 補抓：每 30 分鐘檢查一次，平常只讀資料庫、不發請求。有年份完全沒有紀錄 → 跑完整一輪；
+ *   年份都有紀錄、但有上市待查（PENDING）的明細（例如新增了之前沒人持有的股票）→ 只查明細，不重抓列表
  * 每日和補抓都在啟動輪結束後才開始排。
  *
  * 和行情共用兩樣東西：
  * - MarketLocks：拿不到鎖代表行情或另一輪除權息正在跑 → 啟動輪、每日輪延後再試，補抓這次跳過
  * - MarketRefreshState 的冷卻：冷卻中不查；同步被擋時開始冷卻，行情排程也會跟著停
  *
- * 每一輪的摘要（年份、筆數、有沒有被擋）由 DividendSyncService.syncMarket 寫；這裡只寫來源和跳過、延後、冷卻的原因。
+ * 每一輪的摘要（年份、筆數、有沒有被擋）由 DividendSyncService（syncMarket、syncDetailsOnly）寫；這裡只寫來源和跳過、延後、冷卻的原因。
  */
 public class DividendSyncScheduler implements AutoCloseable {
 
 	private static final Logger log = LoggerFactory.getLogger(DividendSyncScheduler.class);
 
 	enum Trigger {
-		STARTUP("啟動"), DAILY("每日"), BACKFILL("補抓");
+		STARTUP("啟動"), DAILY("每日"), BACKFILL("補抓"), BACKFILL_DETAILS("補抓明細");
 
 		private final String label;
 
 		Trigger(String label) {
 			this.label = label;
+		}
+
+		/** 補抓（含只查明細）冷卻中或拿不到鎖就跳過：30 分鐘後還會再檢查，不必另外排。 */
+		private boolean skipsWhenBusy() {
+			return this == BACKFILL || this == BACKFILL_DETAILS;
 		}
 	}
 
@@ -121,13 +127,17 @@ public class DividendSyncScheduler implements AutoCloseable {
 		scheduleNextDaily(market);
 	}
 
-	/** 補抓檢查：不看休市日；沒有缺的年份就什麼都不做（不寫 log、不發請求）。冷卻中或拿不到鎖就跳過，下次檢查再說。 */
+	/**
+	 * 補抓檢查：不看休市日。有缺的年份 → 完整一輪（最後本來就會查明細）；沒有缺的年份、但有待查明細 → 只查明細；
+	 * 兩個都沒有就什麼都不做（不寫 log、不發請求）。冷卻中或拿不到鎖就跳過，下次檢查再說。
+	 */
 	void runBackfillCheck(Market market) {
 		try {
-			if (!syncService.hasMissingYears(market)) {
-				return;
+			if (syncService.hasMissingYears(market)) {
+				attempt(market, Trigger.BACKFILL);
+			} else if (syncService.hasPendingDetails(market)) {
+				attempt(market, Trigger.BACKFILL_DETAILS);
 			}
-			attempt(market, Trigger.BACKFILL);
 		} catch (RuntimeException e) {
 			// 這是 scheduleWithFixedDelay 的工作：例外丟出去會讓之後的檢查全部停掉，所以一定要接住
 			log.warn("除權息排程 來源={} 市場={} 發生例外", Trigger.BACKFILL.label, market, e);
@@ -143,7 +153,7 @@ public class DividendSyncScheduler implements AutoCloseable {
 		MarketRefreshState state = refreshService.state(market);
 		Instant now = clock.instant();
 		if (state.isCoolingDown(now)) {
-			if (trigger == Trigger.BACKFILL) {
+			if (trigger.skipsWhenBusy()) {
 				log.info("除權息排程 來源={} 市場={}：冷卻中（到 {}），這次跳過", trigger.label, market, state.cooldownUntil());
 				return Optional.empty();
 			}
@@ -151,7 +161,7 @@ public class DividendSyncScheduler implements AutoCloseable {
 			return Optional.of(state.cooldownUntil());
 		}
 		if (!marketLocks.tryAcquire(market)) {
-			if (trigger == Trigger.BACKFILL) {
+			if (trigger.skipsWhenBusy()) {
 				log.info("除權息排程 來源={} 市場={}：行情或另一輪除權息正在跑，這次跳過", trigger.label, market);
 				return Optional.empty();
 			}
@@ -161,7 +171,8 @@ public class DividendSyncScheduler implements AutoCloseable {
 		}
 		try {
 			log.info("除權息排程 來源={} 市場={}：開始同步", trigger.label, market);
-			DividendSyncResult result = syncService.syncMarket(market);
+			DividendSyncResult result = trigger == Trigger.BACKFILL_DETAILS ? syncService.syncDetailsOnly(market)
+					: syncService.syncMarket(market);
 			if (result.blocked()) {
 				// 和行情共用同一份狀態：行情的排程也會看到冷卻，這段時間兩邊都不查這個市場
 				Instant until = clock.instant().plus(cooldown);
