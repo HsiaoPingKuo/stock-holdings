@@ -5,6 +5,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.Objects;
 
+import io.hsiaopingkuo.stockholdings.calc.DividendDetailCheck;
 import io.hsiaopingkuo.stockholdings.calc.DividendEventInput;
 import io.hsiaopingkuo.stockholdings.calc.DividendKind;
 import io.hsiaopingkuo.stockholdings.calc.DividendSource;
@@ -247,6 +248,20 @@ public class DividendEvent {
 	private DividendListRow toListRow() {
 		return new DividendListRow(market, exDate, code, name, kind, prevClose, exRightReference, rightsPlusDividend,
 				dividendReference, listedCashPerShare, listedStockPerThousand, detailStockNo, detailDate);
+	}
+
+	/**
+	 * 明細和列表「減除股利參考價」比對（交卷後修補）。只用存著的欄位，不打官方、不改任何值。
+	 * 只有上市、查到明細（FOUND）的才比；明細查到了但採用的來源不是官方，代表這一筆是 ambiguous
+	 * （同一份列表出現兩列，存成「無法取得」）或明細的數字不能用，當成無法比對。
+	 */
+	public DividendDetailCheck.Comparison checkDetail() {
+		if (market != Market.TWSE || detailStatus != DividendDetailStatus.FOUND) {
+			return DividendDetailCheck.Comparison.notComparable();
+		}
+		boolean ambiguous = source != DividendSource.OFFICIAL;
+		return DividendDetailCheck.compare(prevClose, dividendReference, detailCashPerShare, detailStockPerThousand,
+				ambiguous);
 	}
 
 	/** 轉成重播用的 record。「無法取得」的也要給，重播才會列進明細。 */

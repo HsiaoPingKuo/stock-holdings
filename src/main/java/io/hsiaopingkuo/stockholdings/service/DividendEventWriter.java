@@ -1,5 +1,6 @@
 package io.hsiaopingkuo.stockholdings.service;
 
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -14,6 +15,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import io.hsiaopingkuo.stockholdings.calc.DividendDetailCheck;
 import io.hsiaopingkuo.stockholdings.entity.DividendDetailStatus;
 import io.hsiaopingkuo.stockholdings.entity.DividendEvent;
 import io.hsiaopingkuo.stockholdings.entity.DividendFetchRange;
@@ -124,6 +126,7 @@ public class DividendEventWriter {
 
 	/**
 	 * 存一次明細查詢的結果（FOUND／NOT_FOUND／FAILED；被擋不會傳進來）。
+	 * 查到明細時順便和列表的減除股利參考價比對一次，對不上只記 WARN、照常存：分不出是明細錯還是列表錯，不自動修正。
 	 *
 	 * @return 存完之後的明細狀態；事件找不到時（不會發生，事件不會被刪）是 null
 	 */
@@ -132,8 +135,28 @@ public class DividendEventWriter {
 		return eventRepository.findById(eventId)
 				.map(event -> {
 					event.applyDetailResult(result, now);
+					if (event.getDetailStatus() == DividendDetailStatus.FOUND) {
+						warnIfMismatch(event);
+					}
 					return event.getDetailStatus();
 				})
 				.orElse(null);
+	}
+
+	/** 只在寫入明細時記一次；打開頁面時的比對（DividendConsistencyService）不寫 log，才不會每次重新整理都記。 */
+	private static void warnIfMismatch(DividendEvent event) {
+		DividendDetailCheck.Comparison comparison = event.checkDetail();
+		if (comparison.mismatch()) {
+			log.warn("除權息明細和減除股利參考價對不上（只標記待確認，不修正）：{} {}，明細 C={} S={}，反推參考價 {}，列表 {}，差距 {}（容許 {} ～ {}）",
+					event.getCode(), event.getExDate(), plain(event.getDetailCashPerShare()),
+					plain(event.getDetailStockPerThousand()), plain(comparison.derivedReference()),
+					plain(comparison.listedReference()), plain(comparison.difference()),
+					plain(comparison.lowerBound()), plain(comparison.upperBound()));
+		}
+	}
+
+	/** 資料庫讀回來的是 8 位小數（1.20000000），log 去掉多餘的 0 比較好讀。 */
+	private static String plain(BigDecimal value) {
+		return value.stripTrailingZeros().toPlainString();
 	}
 }

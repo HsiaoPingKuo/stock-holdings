@@ -39,16 +39,21 @@ import io.hsiaopingkuo.stockholdings.calc.DividendEventInput;
 import io.hsiaopingkuo.stockholdings.calc.DividendKind;
 import io.hsiaopingkuo.stockholdings.calc.DividendSource;
 import io.hsiaopingkuo.stockholdings.calc.TradeSide;
+import io.hsiaopingkuo.stockholdings.entity.DividendEvent;
 import io.hsiaopingkuo.stockholdings.entity.Holding;
 import io.hsiaopingkuo.stockholdings.entity.Market;
 import io.hsiaopingkuo.stockholdings.entity.Quote;
 import io.hsiaopingkuo.stockholdings.entity.Trade;
 import io.hsiaopingkuo.stockholdings.quote.DailyQuote;
+import io.hsiaopingkuo.stockholdings.quote.DividendDetailResult;
+import io.hsiaopingkuo.stockholdings.quote.DividendListRow;
 import io.hsiaopingkuo.stockholdings.quote.MarketResolver;
 import io.hsiaopingkuo.stockholdings.quote.TpexOtcClient;
 import io.hsiaopingkuo.stockholdings.quote.TpexTradingStockClient;
 import io.hsiaopingkuo.stockholdings.quote.TwseMiIndexClient;
+import io.hsiaopingkuo.stockholdings.quote.TwseDividendDetail;
 import io.hsiaopingkuo.stockholdings.quote.TwseStockDayClient;
+import io.hsiaopingkuo.stockholdings.repository.DividendEventRepository;
 import io.hsiaopingkuo.stockholdings.repository.HoldingRepository;
 import io.hsiaopingkuo.stockholdings.repository.IdempotencyRecordRepository;
 import io.hsiaopingkuo.stockholdings.repository.QuoteRepository;
@@ -97,6 +102,9 @@ class HoldingWebControllerTest {
 	@Autowired
 	private IdempotencyRecordRepository idempotencyRecordRepository;
 
+	@Autowired
+	private DividendEventRepository dividendEventRepository;
+
 	@MockitoBean
 	private DividendEventProvider dividendEventProvider;
 
@@ -120,6 +128,21 @@ class HoldingWebControllerTest {
 		holdingRepository.deleteAll();
 		quoteRepository.deleteAll();
 		idempotencyRecordRepository.deleteAll();
+		dividendEventRepository.deleteAll();
+	}
+
+	/**
+	 * 存一筆上市權息事件和查到的明細。列表值照實測 2884 2025-07-22（前收 34.20、減除股利參考價 32.67），
+	 * 明細給現金 1.2、每千股 10 股時一致；故意給錯的現金股利時對不上。
+	 */
+	private DividendEvent twseEventWithDetail(String code, LocalDate exDate, String cash, String stockPerThousand) {
+		DividendListRow row = new DividendListRow(Market.TWSE, exDate, code, null, DividendKind.CASH_AND_STOCK,
+				new BigDecimal("34.20"), new BigDecimal("32.67"), new BigDecimal("1.527222"), new BigDecimal("32.67"),
+				null, null, code, exDate);
+		DividendEvent event = new DividendEvent(row, false, NOW);
+		event.applyDetailResult(DividendDetailResult.found(
+				new TwseDividendDetail(code, new BigDecimal(cash), new BigDecimal(stockPerThousand))), NOW);
+		return dividendEventRepository.saveAndFlush(event);
 	}
 
 	private Holding holding(String code, String name) {
@@ -282,6 +305,31 @@ class HoldingWebControllerTest {
 	}
 
 	// ===== 明細 =====
+
+	@Test
+	void 明細_明細和參考價對不上的那一筆顯示官方待確認_一致的只顯示官方_清單頁不顯示() throws Exception {
+		Holding esun = holding("2884", "玉山金");
+		trade(esun, TradeSide.BUY, NOV_02, 2000, "30.00");
+		DividendEvent consistent = twseEventWithDetail("2884", NOV_10, "1.2", "10");
+		// 現金股利讀錯成 0.5 元：反推 33.366，比列表 32.67 多 0.696
+		DividendEvent mismatch = twseEventWithDetail("2884", NOV_16, "0.5", "10");
+		// 重播的事件和資料庫裡存的是同一份
+		given(dividendEventProvider.eventsByCode(any()))
+				.willReturn(Map.of("2884", List.of(consistent.toInput(), mismatch.toInput())));
+
+		String body = html(get("/holdings/{id}", esun.getId()));
+
+		assertThat(StringUtils.countOccurrencesOf(body, ">官方<")).isEqualTo(1);
+		assertThat(StringUtils.countOccurrencesOf(body, ">官方（待確認）<")).isEqualTo(1);
+		assertThat(StringUtils.countOccurrencesOf(body, "明細和參考價對不上，請以券商入帳為準")).isEqualTo(1);
+		// 說明緊接在待確認那一筆的來源後面。這一筆的數字照常計入：11/10 已配 20 股，可參與 2,020 股，
+		// 現金 2,020 × 0.5 = 1,010 元、配股 2,020 × 10 ÷ 1000 = 20.2 → 20 股
+		int unconfirmed = body.indexOf(">官方（待確認）<");
+		assertThat(body.indexOf("明細和參考價對不上")).isGreaterThan(unconfirmed);
+		assertThat(body.substring(body.indexOf("2026-11-16"), unconfirmed)).contains("2,020", "1,010", "20 股");
+
+		assertThat(html(get("/holdings"))).doesNotContain("待確認", "明細和參考價對不上");
+	}
 
 	@Test
 	void 明細_推估標示_除權息來源_單次2萬元以上提示補充保費() throws Exception {
