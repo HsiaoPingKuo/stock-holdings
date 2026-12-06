@@ -114,6 +114,7 @@ Windows PowerShell 的最後一行改成 `.\mvnw.cmd spring-boot:run`。
 - **伺服器啟動時**也會抓一次：每個市場在收盤價的啟動查詢結束後開始，抓「最早一筆交易的那一年（最早 2021 年）到今年」。
   以前年份抓完過的就不再抓，今年每次都會重抓。
 - **補登了更早年份的交易**時，每 30 分鐘會檢查一次，有缺的年份在背景補抓。
+- **新增之前沒人持有的上市股票**時，同一個檢查也會補查持有期間還沒查過的除權息明細（只查明細，不重抓整年的列表），不用等到下一個交易日 07:30。查詢失敗的明細仍然等下一個交易日 07:30 再查。
 - 每兩個請求之間隨機等 3.2～5.8 秒；被官方擋下時，和收盤價一起暫停 30 分鐘。
 
 **「股利資料更新中」的意思**：這檔持股持有期間的除權息資料還沒抓完（例如剛啟動、剛補登更早的交易、官方暫時連不上）。
@@ -266,7 +267,7 @@ set TWSE_HOLIDAY_URL=
 | `quote.dividend-read-timeout`<br>（環境變數 `DIVIDEND_READ_TIMEOUT`） | 20s | 除權息 API 等待回應的上限（一次查一整年，實測約 5 秒，行情的 5 秒不夠）；建立連線沿用 `quote.connect-timeout` |
 | `dividend.sync.enabled` | true | 除權息同步的開關 |
 | `dividend.sync.daily-time` | 07:30 | 每個交易日重抓今年的時間（台北時間） |
-| `dividend.sync.backfill-check-interval` | 30m | 多久檢查一次有沒有年份還沒抓（只讀資料庫，有缺才發請求） |
+| `dividend.sync.backfill-check-interval` | 30m | 多久檢查一次有沒有年份還沒抓，或有上市股票的除權息明細還沒查（只讀資料庫，有缺才發請求） |
 | `dividend.sync.retry-delay` | 5m | 收盤價或另一輪除權息正在查時，延後多久再試 |
 | `idempotency.retention` | 24h | 同一個 `Idempotency-Key` 保留多久 |
 | `idempotency.cleanup-enabled` | true | 是否定期刪除過期紀錄 |
