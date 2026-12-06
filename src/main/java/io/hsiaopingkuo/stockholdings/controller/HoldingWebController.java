@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 
 import org.springframework.beans.propertyeditors.StringTrimmerEditor;
@@ -46,6 +47,7 @@ import io.hsiaopingkuo.stockholdings.exception.TradeNotFoundException;
 import io.hsiaopingkuo.stockholdings.exception.TradeOversellException;
 import io.hsiaopingkuo.stockholdings.exception.TradeValidationException;
 import io.hsiaopingkuo.stockholdings.exception.VersionConflictException;
+import io.hsiaopingkuo.stockholdings.service.DividendConsistencyService;
 import io.hsiaopingkuo.stockholdings.service.HoldingService;
 import io.hsiaopingkuo.stockholdings.service.HoldingV2QueryService;
 import io.hsiaopingkuo.stockholdings.service.IdempotencyService;
@@ -81,13 +83,15 @@ public class HoldingWebController {
 	private final HoldingV2QueryService queryService;
 	private final TradeService tradeService;
 	private final IdempotencyService idempotencyService;
+	private final DividendConsistencyService consistencyService;
 	private final Clock clock;
 
 	public HoldingWebController(HoldingV2QueryService queryService, TradeService tradeService,
-			IdempotencyService idempotencyService, Clock clock) {
+			IdempotencyService idempotencyService, DividendConsistencyService consistencyService, Clock clock) {
 		this.queryService = queryService;
 		this.tradeService = tradeService;
 		this.idempotencyService = idempotencyService;
+		this.consistencyService = consistencyService;
 		this.clock = clock;
 	}
 
@@ -280,13 +284,23 @@ public class HoldingWebController {
 	private String showDetail(HoldingV2View view, List<Long> marks, Model model) {
 		model.addAttribute("h", HoldingPageRow.of(view));
 		model.addAttribute("trades", view.trades());
-		model.addAttribute("dividends",
-				view.dataError() ? List.of() : view.replay().dividends().stream().map(DividendRow::new).toList());
+		model.addAttribute("dividends", view.dataError() ? List.of() : dividendRows(view));
 		model.addAttribute("marks", marks == null ? List.of() : marks);
 		// 刪除表單共用一個一次性編號：每次畫面重新產生都換新的；刪不同筆時內容不同，不會互相影響
 		model.addAttribute("deleteRequestId", newRequestId());
 		addDateRange(model);
 		return "holding-detail";
+	}
+
+	/**
+	 * 明細頁的除權息表：明細和參考價對不上的那幾筆標「官方（待確認）」。
+	 * 同一個代號、同一個除權息日只有一筆事件，所以用除權息日對應；只改顯示，股利和配股的數字照常。
+	 */
+	private List<DividendRow> dividendRows(HoldingV2View view) {
+		Set<LocalDate> unconfirmed = consistencyService.unconfirmedExDates(view.row().code());
+		return view.replay().dividends().stream()
+				.map(detail -> new DividendRow(detail, unconfirmed.contains(detail.exDate())))
+				.toList();
 	}
 
 	/**

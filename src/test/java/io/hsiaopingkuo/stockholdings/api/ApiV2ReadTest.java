@@ -34,20 +34,26 @@ import io.hsiaopingkuo.stockholdings.calc.DividendEventInput;
 import io.hsiaopingkuo.stockholdings.calc.DividendKind;
 import io.hsiaopingkuo.stockholdings.calc.DividendSource;
 import io.hsiaopingkuo.stockholdings.calc.TradeSide;
+import io.hsiaopingkuo.stockholdings.entity.DividendEvent;
 import io.hsiaopingkuo.stockholdings.entity.Holding;
 import io.hsiaopingkuo.stockholdings.entity.Market;
 import io.hsiaopingkuo.stockholdings.entity.Quote;
 import io.hsiaopingkuo.stockholdings.entity.Trade;
 import io.hsiaopingkuo.stockholdings.quote.DailyQuote;
+import io.hsiaopingkuo.stockholdings.quote.DividendDetailResult;
+import io.hsiaopingkuo.stockholdings.quote.DividendListRow;
 import io.hsiaopingkuo.stockholdings.quote.MarketResolver;
 import io.hsiaopingkuo.stockholdings.quote.TpexOtcClient;
 import io.hsiaopingkuo.stockholdings.quote.TpexTradingStockClient;
 import io.hsiaopingkuo.stockholdings.quote.TwseMiIndexClient;
+import io.hsiaopingkuo.stockholdings.quote.TwseDividendDetail;
 import io.hsiaopingkuo.stockholdings.quote.TwseStockDayClient;
+import io.hsiaopingkuo.stockholdings.repository.DividendEventRepository;
 import io.hsiaopingkuo.stockholdings.repository.HoldingRepository;
 import io.hsiaopingkuo.stockholdings.repository.QuoteRepository;
 import io.hsiaopingkuo.stockholdings.repository.TradeRepository;
 import io.hsiaopingkuo.stockholdings.service.DividendEventProvider;
+import tools.jackson.databind.json.JsonMapper;
 
 /**
  * 第 6 題 /api/v2 的讀取：清單（含已賣光、沒有收盤價）、單筆明細、總計、資料異常。
@@ -85,6 +91,9 @@ class ApiV2ReadTest {
 	@Autowired
 	private QuoteRepository quoteRepository;
 
+	@Autowired
+	private DividendEventRepository dividendEventRepository;
+
 	@MockitoBean
 	private DividendEventProvider dividendEventProvider;
 
@@ -107,6 +116,7 @@ class ApiV2ReadTest {
 	void cleanUp() {
 		holdingRepository.deleteAll();
 		quoteRepository.deleteAll();
+		dividendEventRepository.deleteAll();
 	}
 
 	private Holding holding(String code, String name) {
@@ -222,6 +232,36 @@ class ApiV2ReadTest {
 		mockMvc.perform(get("/api/v2/holdings/{id}", 999999))
 				.andExpect(status().isNotFound())
 				.andExpect(jsonPath("$.error.code").value("NOT_FOUND"));
+	}
+
+	/**
+	 * 交卷後修補：網頁會把明細和參考價對不上的事件標成「官方（待確認）」，API 刻意不提供這個標記。
+	 * 資料庫裡存一筆真的對不上的事件（列表照實測 2884：前收 34.20、減除股利參考價 32.67；明細的現金股利故意錯成 0.5 元），
+	 * dividends 的 JSON 要和沒有這個功能時完全一樣：沒有多的欄位，數字和 source 照明細。
+	 */
+	@Test
+	void 單筆_明細和參考價對不上_dividends的JSON和改之前完全一樣() throws Exception {
+		Holding esun = holding("2884", "玉山金");
+		trade(esun, TradeSide.BUY, NOV_02, 2000, "30.00");
+		DividendListRow row = new DividendListRow(Market.TWSE, NOV_10, "2884", null, DividendKind.CASH_AND_STOCK,
+				new BigDecimal("34.20"), new BigDecimal("32.67"), new BigDecimal("1.527222"), new BigDecimal("32.67"),
+				null, null, "2884", NOV_10);
+		DividendEvent event = new DividendEvent(row, false, NOW);
+		event.applyDetailResult(DividendDetailResult.found(
+				new TwseDividendDetail("2884", new BigDecimal("0.5"), BigDecimal.TEN)), NOW);
+		event = dividendEventRepository.saveAndFlush(event);
+		assertThat(event.checkDetail().mismatch()).isTrue();
+		given(dividendEventProvider.eventsByCode(any())).willReturn(Map.of("2884", List.of(event.toInput())));
+
+		String body = mockMvc.perform(get("/api/v2/holdings/{id}", esun.getId()))
+				.andExpect(status().isOk())
+				.andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+
+		// 2,000 股 × 0.5 元 = 1,000 元；2,000 股 × 每千股 10 股 = 20 股
+		assertThat(JsonMapper.builder().build().readTree(body).get("dividends").toString()).isEqualTo("""
+				[{"ex_date":"2026-11-10","kind":"CASH_AND_STOCK","eligible_shares":2000,"cash":1000,\
+				"stock_shares":20,"source":"OFFICIAL"}]""");
+		assertThat(body).doesNotContain("待確認", "unconfirmed", "mismatch");
 	}
 
 	@Test

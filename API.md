@@ -152,6 +152,8 @@
 | `stock_shares` | 這次配到的股數；`source` 是 `UNAVAILABLE` 時是 `null` |
 | `source` | `OFFICIAL`：官方數字<br>`ESTIMATED`：官方沒有明細，用參考價估算的<br>`UNAVAILABLE`：無法取得，**不計入**股利和配股。請在畫面上提示使用者 |
 
+- 網頁會在上市除權息的明細和參考價對不上時，把來源顯示成「官方（待確認）」。API 不提供這個欄位，數字和 `source` 照常回傳。
+
 找不到持股時回 404 `NOT_FOUND`。已賣光的持股照樣查得到。
 
 ### 2.3 GET /api/v2/summary
