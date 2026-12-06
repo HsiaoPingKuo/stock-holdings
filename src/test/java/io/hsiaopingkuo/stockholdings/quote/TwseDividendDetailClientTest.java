@@ -8,8 +8,11 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
@@ -156,5 +159,39 @@ class TwseDividendDetailClientTest {
 		assertThat(client.fetchDetail("2884", JUL_22).status()).isEqualTo(Status.FAILED);
 		assertThat(client.fetchDetail("2884", JUL_22).status()).isEqualTo(Status.FAILED);
 		assertThat(client.fetchDetail("2884", JUL_22).status()).isEqualTo(Status.FAILED);
+	}
+
+	/**
+	 * 2026-12-06 實測的 10 筆明細（交卷後修補：明細和參考價比對用）。原始字串照官方：
+	 * 千分位要去掉（1,982.8 股）、小數要完整保留（109.3 股、3.010103 元／股），不可以被截成整數。
+	 */
+	@ParameterizedTest(name = "{0} {1}")
+	@CsvSource({
+			"1519, 20240725, 6, 100",
+			"1808, 20240926, 3, 1200",
+			"3056, 20230818, 4.1, 410",
+			"2597, 20240814, 0, 400",
+			"6446, 20260709, 1.490152, 109.3",
+			"6669, 20260902, 0, 1982.8",
+			"7610, 20260713, 0.5, 200.1",
+			"2614, 20261006, 0.4, 80",
+			"6191, 20250718, 3.010103, 0",
+			"3311, 20250619, 0, 0"
+	})
+	void 實測資料_2026年12月取得的10筆_現金和配股照原始字串解析(String code, String date, String cash, String stock) {
+		TwseDividendDetailClient client = clientFor(BASE_URL);
+		server.expect(requestTo(BASE_URL + "/rwd/zh/exRight/TWT49UDetail?STK_NO=" + code + "&T1=" + date
+				+ "&response=json"))
+				.andRespond(withSuccess(new ClassPathResource("dividends/twse-twt49u-detail-" + code + "-" + date + ".json"),
+						MediaType.APPLICATION_JSON));
+
+		DividendDetailResult result = client.fetchDetail(code, LocalDate.parse(date, DateTimeFormatter.BASIC_ISO_DATE));
+
+		assertThat(result.status()).isEqualTo(Status.FOUND);
+		assertThat(result.detail().code()).isEqualTo(code);
+		// 用 equals 比：連小數位數都要和原始字串一樣，才看得出有沒有被截掉
+		assertThat(result.detail().cashPerShare()).isEqualTo(new BigDecimal(cash));
+		assertThat(result.detail().stockPerThousand()).isEqualTo(new BigDecimal(stock));
+		server.verify();
 	}
 }
