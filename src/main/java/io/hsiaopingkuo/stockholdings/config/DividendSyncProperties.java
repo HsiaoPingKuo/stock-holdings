@@ -12,7 +12,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
  *
  * @param enabled               排程開關（測試時關掉，避免跑測試時發出請求）
  * @param dailyTime             每個交易日同步一次的時間
- * @param backfillCheckInterval 多久檢查一次「有沒有年份還沒有紀錄」（檢查只讀資料庫，有缺才發請求）
+ * @param backfillCheckInterval 多久檢查一次「有沒有年份還沒有紀錄，或有上市待查的明細」（檢查只讀資料庫，有缺才發請求）
  * @param retryDelay            啟動輪、每日輪拿不到市場鎖（另一邊正在跑）時，延後多久再試
  */
 @ConfigurationProperties("dividend.sync")

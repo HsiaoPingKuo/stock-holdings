@@ -37,6 +37,7 @@ import io.hsiaopingkuo.stockholdings.repository.TradeRepository;
  * ① 從所有交易最早的那一年（最早 2021）到今年，挑出要抓的年份：抓完的過去年份跳過，今年每一輪都抓
  * ② 每一年查一次列表：有資料 → 寫入事件；沒資料 → 記成抓過；失敗 → 不記錄，下一輪再試；被擋 → 停止
  * ③ 只有上市：對 holding 表裡的代號、除權息日晚於那檔第一筆交易日、用列表算不出官方值的事件查明細
+ * 另外有「只查明細」的一輪（syncDetailsOnly）：補抓排程發現有待查明細、但年份都抓過時用，只做 ③ 而且只查 PENDING。
  *
  * 官方 API 一律在交易外呼叫（F-01）：這個類別不加 @Transactional，寫入交給 DividendEventWriter 的短交易。
  * 同一個市場的每兩個請求之間隨機等 3.2～5.8 秒（沿用行情的設定）。不會丟例外。
@@ -97,9 +98,23 @@ public class DividendSyncService {
 
 	/** 同步一個市場一輪。不會丟例外。 */
 	public DividendSyncResult syncMarket(Market market) {
+		return execute(market, false);
+	}
+
+	/**
+	 * 補抓排程用：只查上市「待查」（PENDING）的明細，不重抓列表。
+	 * 用在年份都抓過、但新增了之前沒人持有的上市股票時；FAILED 不在這裡查，留給每日輪（同一天不重查的規則不變）。
+	 * 上櫃不需要明細，不發請求。不會丟例外。
+	 */
+	public DividendSyncResult syncDetailsOnly(Market market) {
+		return execute(market, true);
+	}
+
+	/** 完整一輪和只查明細共用：中斷、例外的處理和摘要 log 只寫一份。 */
+	private DividendSyncResult execute(Market market, boolean detailsOnly) {
 		Round round = new Round(market);
 		try {
-			round.outcome = run(round);
+			round.outcome = detailsOnly ? runDetailsOnly(round) : run(round);
 		} catch (InterruptedException e) {
 			// 伺服器關閉：保留中斷旗標，讓上層的執行緒也知道要停
 			Thread.currentThread().interrupt();
@@ -109,8 +124,10 @@ public class DividendSyncService {
 			round.outcome = DividendSyncResult.Outcome.ERROR;
 		}
 		DividendSyncResult result = round.toResult();
-		log.info("除權息同步 {}：{}，抓到年份 {}，失敗年份 {}，新增 {} 筆、更新 {} 筆，明細查 {} 筆（查到 {}、查不到 {}、失敗 {}）",
-				market, result.outcome(), result.fetchedYears(), result.failedYears(), result.eventsInserted(),
+		// 格式和完整一輪相同，只在市場後面標出「只查明細」，看 log 就分得出是哪一種
+		log.info("除權息同步 {}{}：{}，抓到年份 {}，失敗年份 {}，新增 {} 筆、更新 {} 筆，明細查 {} 筆（查到 {}、查不到 {}、失敗 {}）",
+				market, detailsOnly ? "（只查明細）" : "", result.outcome(), result.fetchedYears(),
+				result.failedYears(), result.eventsInserted(),
 				result.eventsUpdated(), result.detailsQueried(), result.detailsFound(), result.detailsNotFound(),
 				result.detailsFailed());
 		return result;
@@ -128,7 +145,17 @@ public class DividendSyncService {
 				return DividendSyncResult.Outcome.BLOCKED;
 			}
 		}
-		if (round.market == Market.TWSE && !fetchDetails(round, today)) {
+		if (round.market == Market.TWSE && !fetchDetails(round, today, true)) {
+			return DividendSyncResult.Outcome.BLOCKED;
+		}
+		return DividendSyncResult.Outcome.COMPLETED;
+	}
+
+	private DividendSyncResult.Outcome runDetailsOnly(Round round) throws InterruptedException {
+		if (round.market != Market.TWSE) {
+			return DividendSyncResult.Outcome.COMPLETED;
+		}
+		if (!fetchDetails(round, LocalDate.now(clock), false)) {
 			return DividendSyncResult.Outcome.BLOCKED;
 		}
 		return DividendSyncResult.Outcome.COMPLETED;
@@ -169,6 +196,17 @@ public class DividendSyncService {
 			}
 		}
 		return false;
+	}
+
+	/**
+	 * 補抓排程用：有沒有上市「待查」（PENDING）的明細。只讀資料庫、不發請求。
+	 * 篩選和實際查詢共用 detailCandidates；FAILED 不算，留給每日輪重查。上櫃不需要明細，一律沒有。
+	 */
+	public boolean hasPendingDetails(Market market) {
+		if (market != Market.TWSE) {
+			return false;
+		}
+		return !detailCandidates(LocalDate.now(clock), false).isEmpty();
 	}
 
 	/** 要從哪一年開始抓：最早交易那一年，但不早於 2021。 */
@@ -213,26 +251,13 @@ public class DividendSyncService {
 	}
 
 	/**
-	 * 上市明細：holding 表裡的代號（含已賣光的）、除權息日晚於那檔第一筆交易日、
-	 * 待查或「失敗而且今天還沒查過」的事件。
+	 * 查上市明細。要查哪些由 detailCandidates 決定。
 	 *
+	 * @param includeFailed 是否也查「失敗而且今天還沒查過」的（每日輪、啟動輪是 true，只查明細的補抓是 false）
 	 * @return false 代表被擋
 	 */
-	private boolean fetchDetails(Round round, LocalDate today) throws InterruptedException {
-		Map<String, LocalDate> firstTradeByCode = tradeRepository.findFirstTradeDateByCode().stream()
-				.collect(Collectors.toMap(CodeFirstTradeDate::code, CodeFirstTradeDate::firstTradeDate));
-		if (firstTradeByCode.isEmpty()) {
-			return true;
-		}
-		// 除權息日當天或之前買的才領得到；第一筆交易之前的事件不影響這檔，查了也用不到
-		List<DividendEvent> candidates = eventRepository
-				.findDetailCandidates(Market.TWSE, firstTradeByCode.keySet(), DividendDetailStatus.PENDING,
-						DividendDetailStatus.FAILED, today.atStartOfDay())
-				.stream()
-				.filter(event -> event.getExDate().isAfter(firstTradeByCode.get(event.getCode())))
-				.toList();
-
-		for (DividendEvent event : candidates) {
+	private boolean fetchDetails(Round round, LocalDate today, boolean includeFailed) throws InterruptedException {
+		for (DividendEvent event : detailCandidates(today, includeFailed)) {
 			beforeRequest(round);
 			round.detailsQueried++;
 			DividendDetailResult result = twseDetailClient.fetchDetail(event.getDetailStockNo(), event.getDetailDate());
@@ -258,6 +283,29 @@ public class DividendSyncService {
 			}
 		}
 		return true;
+	}
+
+	/**
+	 * 要查明細的上市事件。補抓前的檢查和實際查詢都用這個方法，規則只寫在這裡：
+	 * - 代號在 holding 表裡（含已賣光的）
+	 * - 狀態是 PENDING；includeFailed 時再加上「FAILED 而且今天還沒查過」（同一天不重查）
+	 * - 除權息日晚於那檔的第一筆交易日
+	 */
+	private List<DividendEvent> detailCandidates(LocalDate today, boolean includeFailed) {
+		Map<String, LocalDate> firstTradeByCode = tradeRepository.findFirstTradeDateByCode().stream()
+				.collect(Collectors.toMap(CodeFirstTradeDate::code, CodeFirstTradeDate::firstTradeDate));
+		if (firstTradeByCode.isEmpty()) {
+			return List.of();
+		}
+		return eventRepository
+				.findDetailCandidates(Market.TWSE, firstTradeByCode.keySet(), DividendDetailStatus.PENDING,
+						DividendDetailStatus.FAILED, today.atStartOfDay())
+				.stream()
+				// 補抓只查 PENDING：FAILED 維持「下一個交易日 07:30 的每日輪才重查」
+				.filter(event -> includeFailed || event.getDetailStatus() == DividendDetailStatus.PENDING)
+				// 除權息日當天或之前買的才領得到；第一筆交易之前的事件不影響這檔，查了也用不到
+				.filter(event -> event.getExDate().isAfter(firstTradeByCode.get(event.getCode())))
+				.toList();
 	}
 
 	/** 同一個市場的每兩個請求之間隨機等一下（非整數秒），第一個請求不用等。 */

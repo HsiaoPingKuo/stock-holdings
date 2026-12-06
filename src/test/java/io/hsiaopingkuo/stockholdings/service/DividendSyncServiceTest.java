@@ -260,6 +260,124 @@ class DividendSyncServiceTest {
 		assertThat(service.hasMissingYears(Market.TPEX)).isTrue();
 	}
 
+	// ===== 補抓：待查的上市明細（交卷後修補）=====
+
+	@Test
+	void 新增之前沒人持有的上市股票_年份不缺但有待查明細_只查明細不重抓列表() {
+		hold("2330", Market.TWSE, LocalDate.of(2025, 6, 10), 1500);
+		service.syncMarket(Market.TWSE);
+		// 2884 的權息事件已經存進來，但當時沒人持有：維持待查、沒查過
+		assertThat(esun().getDetailStatus()).isEqualTo(DividendDetailStatus.PENDING);
+		assertThat(service.hasPendingDetails(Market.TWSE)).isFalse();
+
+		hold("2884", Market.TWSE, LocalDate.of(2025, 7, 1), 2000);
+		assertThat(service.hasMissingYears(Market.TWSE)).isFalse();
+		assertThat(service.hasPendingDetails(Market.TWSE)).isTrue();
+
+		twseList.asked.clear();
+		DividendSyncResult result = service.syncDetailsOnly(Market.TWSE);
+
+		assertThat(twseList.asked).isEmpty();
+		assertThat(detailClient.asked).containsExactly("2884");
+		assertThat(result.outcome()).isEqualTo(Outcome.COMPLETED);
+		assertThat(result.fetchedYears()).isEmpty();
+		assertThat(result.detailsQueried()).isEqualTo(1);
+		assertThat(result.detailsFound()).isEqualTo(1);
+		assertThat(esun().getDetailStatus()).isEqualTo(DividendDetailStatus.FOUND);
+		assertThat(service.hasPendingDetails(Market.TWSE)).isFalse();
+	}
+
+	@Test
+	void 待查明細_上櫃一律沒有_只查明細也不發請求() {
+		hold("8069", Market.TPEX, LocalDate.of(2025, 6, 1), 1000);
+		service.syncMarket(Market.TPEX);
+		tpexList.asked.clear();
+
+		assertThat(service.hasPendingDetails(Market.TPEX)).isFalse();
+		DividendSyncResult result = service.syncDetailsOnly(Market.TPEX);
+
+		assertThat(result.outcome()).isEqualTo(Outcome.COMPLETED);
+		assertThat(tpexList.asked).isEmpty();
+		assertThat(detailClient.asked).isEmpty();
+	}
+
+	@Test
+	void 待查明細_除權息日不晚於第一筆交易日_不算() {
+		hold("2330", Market.TWSE, LocalDate.of(2025, 6, 10), 1500);
+		service.syncMarket(Market.TWSE);
+		// 除權息當天才買：領不到，和實際查詢的規則一樣不算待查
+		hold("2884", Market.TWSE, ESUN_EX_DATE, 2000);
+
+		assertThat(service.hasPendingDetails(Market.TWSE)).isFalse();
+		service.syncDetailsOnly(Market.TWSE);
+		assertThat(detailClient.asked).isEmpty();
+	}
+
+	@Test
+	void 明細失敗_不論今天有沒有查過_補抓都不查_留給每日輪() {
+		hold("2884", Market.TWSE, LocalDate.of(2025, 7, 1), 2000);
+		detailClient.answer = stockNo -> DividendDetailResult.failed();
+		service.syncMarket(Market.TWSE);
+		assertThat(esun().getDetailStatus()).isEqualTo(DividendDetailStatus.FAILED);
+
+		// 當天：不算待查，只查明細也不送
+		assertThat(service.hasPendingDetails(Market.TWSE)).isFalse();
+		service.syncDetailsOnly(Market.TWSE);
+		assertThat(detailClient.asked).containsExactly("2884");
+
+		// 隔天（今天還沒查過）：補抓仍然不查
+		clock.advance(Duration.ofDays(1));
+		assertThat(service.hasPendingDetails(Market.TWSE)).isFalse();
+		service.syncDetailsOnly(Market.TWSE);
+		assertThat(detailClient.asked).containsExactly("2884");
+
+		// 每日輪（完整一輪）照舊會重查
+		detailClient.answer = stockNo -> esunDetail();
+		service.syncMarket(Market.TWSE);
+		assertThat(detailClient.asked).containsExactly("2884", "2884");
+		assertThat(esun().getDetailStatus()).isEqualTo(DividendDetailStatus.FOUND);
+	}
+
+	@Test
+	void 只查明細被擋_停止並回報被擋_狀態不變() {
+		hold("2330", Market.TWSE, LocalDate.of(2025, 6, 10), 1500);
+		service.syncMarket(Market.TWSE);
+		hold("2884", Market.TWSE, LocalDate.of(2025, 7, 1), 2000);
+		detailClient.answer = stockNo -> DividendDetailResult.blocked();
+
+		DividendSyncResult result = service.syncDetailsOnly(Market.TWSE);
+
+		assertThat(result.outcome()).isEqualTo(Outcome.BLOCKED);
+		assertThat(result.detailsQueried()).isEqualTo(1);
+		assertThat(esun().getDetailStatus()).isEqualTo(DividendDetailStatus.PENDING);
+		assertThat(esun().getDetailCheckedAt()).isNull();
+		assertThat(service.hasPendingDetails(Market.TWSE)).isTrue();
+	}
+
+	@Test
+	void 只查明細_兩筆待查之間也隨機等3點2到5點8秒() {
+		hold("2330", Market.TWSE, LocalDate.of(2025, 6, 10), 1500);
+		service.syncMarket(Market.TWSE);
+		// 另找一檔沒人持有的權息事件，和 2884 一起變成待查
+		DividendEvent other = eventRepository.findAll().stream()
+				.filter(event -> event.getMarket() == Market.TWSE && event.getKind() == DividendKind.CASH_AND_STOCK
+						&& !event.getCode().equals("2884")
+						&& event.getDetailStatus() == DividendDetailStatus.PENDING)
+				.findFirst()
+				.orElseThrow();
+		hold("2884", Market.TWSE, LocalDate.of(2025, 5, 30), 2000);
+		hold(other.getCode(), Market.TWSE, LocalDate.of(2025, 5, 30), 1000);
+		pause.waits.clear();
+
+		DividendSyncResult result = service.syncDetailsOnly(Market.TWSE);
+
+		assertThat(result.detailsQueried()).isEqualTo(2);
+		assertThat(detailClient.asked).containsExactlyInAnyOrder("2884", other.getCode());
+		// 兩個請求、等一次；第一個請求不用等
+		assertThat(pause.waits).hasSize(1)
+				.allSatisfy(wait -> assertThat(wait).isBetween(Duration.ofMillis(3200), Duration.ofMillis(5800)));
+	}
+
 	// ===== 列表失敗、被擋 =====
 
 	@Test
