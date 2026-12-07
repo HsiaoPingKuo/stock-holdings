@@ -98,6 +98,7 @@
 
 	<h2>新增交易</h2>
 	<!-- 欄位用 text 而不是 number：檢查規則以伺服器為準，錯誤訊息統一顯示在表單上 -->
+	<p class="note">同一天有買有賣時，請依實際成交順序輸入：同一天的交易依輸入順序計算，輸錯要刪除後重新新增。</p>
 	<form id="create-form" th:action="@{/holdings/trades}" th:object="${createForm}" method="post">
 		<!-- 一次性編號：連按兩下送出只會新增一次 -->
 		<input type="hidden" th:field="*{requestId}">
@@ -132,6 +133,7 @@
 		</p>
 		<button type="submit">新增</button>
 	</form>
+
 
 	<h2>持股清單</h2>
 	<p th:if="${#lists.isEmpty(holdings)}">目前沒有持股。</p>
